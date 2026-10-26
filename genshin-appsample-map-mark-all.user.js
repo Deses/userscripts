@@ -1,951 +1,1607 @@
 // ==UserScript==
 // @name         Genshin Appsample Map - Mark All Found
 // @namespace    https://github.com/Deses/userscripts
-// @version      4.3
-// @description  Bulk-mark markers as Found by fetching the master data file directly and calling the site's own _markAsFound API. Skips clicking entirely.
+// @version      5.4
+// @description  Bulk-mark markers as Found in batched Firestore writes. Pick the categories you want to process, per map area. Only markers the site itself lets you mark are offered.
 // @author       Deses
 // @match        https://genshin-impact-map.appsample.com/*
 // @icon         https://genshin-impact-map.appsample.com/favicon.ico
 // @license      BSD-3-Clause
 // @grant        none
-// @run-at       document-start
-// @updateURL    https://raw.githubusercontent.com/Deses/userscripts/refs/heads/main/genshin-mark-all.user.js
-// @downloadURL  https://raw.githubusercontent.com/Deses/userscripts/refs/heads/main/genshin-mark-all.user.js
+// @run-at       document-idle
+// @updateURL    https://raw.githubusercontent.com/Deses/userscripts/refs/heads/main/genshin-appsample-map-mark-all.user.js
+// @downloadURL  https://raw.githubusercontent.com/Deses/userscripts/refs/heads/main/genshin-appsample-map-mark-all.user.js
 // ==/UserScript==
 
 (function () {
   'use strict';
 
-  // -- constants --------------------------------------------------------------
+  const VERSION = '5.4';
+
   const MARKER_URL    = 'https://game-data.lemonapi.com/gim/markers_all.v5.json';
-  const STORAGE_DATA  = 'gim_am_markers_v5';
-  const STORAGE_DONE  = 'gim_am_done_ids';
-  const STORAGE_OPTS  = 'gim_am_opts';
-  const STORAGE_NAMES = 'gim_am_cat_names_en';
+  const FIRESTORE_API = 'https://firestore.googleapis.com/v1/';
+  const FIRESTORE_DOC = 'projects/genshin-impact/databases/(default)/documents';
+  const TOKEN_URL     = 'https://securetoken.googleapis.com/v1/token';
+  const STORAGE_OPTS   = 'gim_am_opts_v5';
+  const STORAGE_BACKUP = 'gim_am_backup_v5';
 
-  // -- debug ------------------------------------------------------------------
-  let DEBUG = true;       // toggle via the panel checkbox
-  let storeUnsub = null;  // redux store subscription handle (active during runs)
-  let lastSeenMsg = null; // last value of state.ui.msg, to detect changes
-  const msgHistory = [];  // recent messages dispatched by the site (rolling)
+  // The site only shows the "Mark as found" button on markers of level 5 or higher.
+  const MIN_MARKABLE_LEVEL = 5;
+  // The site wrongly lets you mark these, but they are not collectibles and they respawn.
+  // Hunter's Ray, Armored Crab, Blubberbeast, Healing Spot, Jellyfish.
+  const NOT_COLLECTIBLE_TYPES = new Set(['o341', 'o363', 'o364', 'o367', 'o370']);
+  const CATEGORY_IDS = ['featured', 'chest', 'hiddenchest', 'collection', 'guide'];
+  const RETRYABLE_STATUS = new Set([409, 429, 500, 503]);
 
-  function dlog(...args) {
-    if (!DEBUG) return;
-    console.log('[AutoMark DBG]', ...args);
-    const el = document.getElementById('am-log');
-    if (!el) return;
-    // pretty-print arg[0] as a string, JSON-serialize the rest
-    const line = document.createElement('div');
-    const head = String(args[0] ?? '');
-    const tail = args.slice(1).map(a => {
-      try { return typeof a === 'string' ? a : JSON.stringify(a); }
-      catch (e) { return '<unserializable>'; }
-    }).join(' ');
-    line.textContent = `${new Date().toLocaleTimeString()} DBG ${head}${tail ? ' ' + tail : ''}`;
-    line.style.color = '#7f849c';
-    el.appendChild(line);
-    el.scrollTop = el.scrollHeight;
-    while (el.children.length > 600) el.removeChild(el.firstChild);
+  const I18N = {
+    en: {
+      autoHideFound: 'Hide found markers automatically',
+      selectIncomplete: 'Select incomplete types',
+      loading: 'Loading...',
+      area: 'Area:',
+      batchSize: 'Batch size',
+      delayMs: 'Delay ms',
+      markSelected: 'Mark selected ({n})',
+      unmarkSelected: 'Unmark selected ({n})',
+      stop: 'Stop',
+      fixInvalid: 'Fix invalid marks ({n})',
+      restoreBackup: 'Restore backup',
+      refresh: 'Refresh',
+      reloadPage: 'Reload page',
+      verbose: 'Verbose',
+      signedIn: 'Signed in:',
+      yes: 'yes',
+      signInFirst: 'NO - sign in on the site first',
+      markable: 'Markable markers:',
+      markableOf: '{n} of {total}',
+      foundInAccount: 'Found in your account:',
+      invalidMarks: 'Invalid marks:',
+      openMarkersTab: 'Open the markers tab of the site so its categories can be read.',
+      confirmUnmark: 'Mark {n} selected markers as NOT found?',
+      confirmRestore: 'Restore your found list to the backup from {time} ({n} markers)?',
+      confirmFix: 'Remove {n} marks the site does not allow?',
+      fetchingMarkers: 'Fetching master markers file...',
+      loadedMarkers: 'Loaded {n} markers.',
+      retrying: 'Firestore answered {status}, retrying in {s}s.',
+      readFoundFailed: 'Could not read your found markers: {msg}',
+      loadFailed: 'Could not load the marker data: {msg}',
+      layoutFailed: 'Could not read the categories of {name}.',
+      noBackup: 'No backup saved yet.',
+      restoring: 'Restoring backup: +{add}, -{remove}.',
+      noInvalid: 'No invalid marks in your account.',
+      alreadyRunning: 'Already running.',
+      nothingToDo: 'Nothing to do.',
+      opStart: '{op}: {n} markers in {b} batches.',
+      opStopped: 'Stopped at {done}/{total}.',
+      opDone: '{op} done: {n} markers.',
+      reloadNeeded: 'The map could not refresh itself. Reload the page to see the new state.',
+      opFailed: '{op} failed: {msg}',
+      stopRequested: 'Stop requested.',
+      refreshed: 'Account state refreshed.',
+      panelMissing: 'The site panel did not appear. Open the markers tab and press Refresh.',
+      saveOptsFailed: 'Could not save options: {msg}',
+      saveBackupFailed: 'Could not save the backup: {msg}',
+      batchCommitted: 'Batch committed ({done}/{total}).',
+      opMark: 'Mark',
+      opUnmark: 'Unmark',
+      opRestoreAdd: 'Restore (add)',
+      opRestoreRemove: 'Restore (remove)',
+      opFix: 'Fix invalid marks',
+      mapFallback: 'map {mid}',
+    },
+    es: {
+      autoHideFound: 'Ocultar marcadores encontrados automáticamente',
+      selectIncomplete: 'Seleccionar tipos incompletos',
+      loading: 'Cargando...',
+      area: 'Área:',
+      batchSize: 'Tamaño de lote',
+      delayMs: 'Pausa (ms)',
+      markSelected: 'Marcar selección ({n})',
+      unmarkSelected: 'Desmarcar selección ({n})',
+      stop: 'Parar',
+      fixInvalid: 'Corregir marcas inválidas ({n})',
+      restoreBackup: 'Restaurar copia',
+      refresh: 'Actualizar',
+      reloadPage: 'Recargar página',
+      verbose: 'Detallado',
+      signedIn: 'Sesión iniciada:',
+      yes: 'sí',
+      signInFirst: 'NO - inicia sesión en la web primero',
+      markable: 'Marcadores tachables:',
+      markableOf: '{n} de {total}',
+      foundInAccount: 'Encontrados en tu cuenta:',
+      invalidMarks: 'Marcas inválidas:',
+      openMarkersTab: 'Abre la pestaña de marcadores de la web para poder leer sus categorías.',
+      confirmUnmark: '¿Marcar {n} marcadores seleccionados como NO encontrados?',
+      confirmRestore: '¿Restaurar tu lista de encontrados a la copia del {time} ({n} marcadores)?',
+      confirmFix: '¿Quitar {n} marcas que la web no permite?',
+      fetchingMarkers: 'Descargando el fichero maestro de marcadores...',
+      loadedMarkers: 'Cargados {n} marcadores.',
+      retrying: 'Firestore respondió {status}, reintentando en {s} s.',
+      readFoundFailed: 'No se pudieron leer tus marcadores encontrados: {msg}',
+      loadFailed: 'No se pudieron cargar los datos de marcadores: {msg}',
+      layoutFailed: 'No se pudieron leer las categorías de {name}.',
+      noBackup: 'Aún no hay ninguna copia guardada.',
+      restoring: 'Restaurando copia: +{add}, -{remove}.',
+      noInvalid: 'No hay marcas inválidas en tu cuenta.',
+      alreadyRunning: 'Ya hay una operación en marcha.',
+      nothingToDo: 'No hay nada que hacer.',
+      opStart: '{op}: {n} marcadores en {b} lotes.',
+      opStopped: 'Detenido en {done}/{total}.',
+      opDone: '{op} terminado: {n} marcadores.',
+      reloadNeeded: 'El mapa no pudo actualizarse solo. Recarga la página para ver el nuevo estado.',
+      opFailed: '{op} falló: {msg}',
+      stopRequested: 'Parada solicitada.',
+      refreshed: 'Estado de la cuenta actualizado.',
+      panelMissing: 'El panel de la web no apareció. Abre la pestaña de marcadores y pulsa Actualizar.',
+      saveOptsFailed: 'No se pudieron guardar las opciones: {msg}',
+      saveBackupFailed: 'No se pudo guardar la copia: {msg}',
+      batchCommitted: 'Lote confirmado ({done}/{total}).',
+      opMark: 'Marcar',
+      opUnmark: 'Desmarcar',
+      opRestoreAdd: 'Restaurar (añadir)',
+      opRestoreRemove: 'Restaurar (quitar)',
+      opFix: 'Corregir marcas inválidas',
+      mapFallback: 'mapa {mid}',
+    },
+    fr: {
+      autoHideFound: 'Masquer automatiquement les marqueurs trouvés',
+      selectIncomplete: 'Sélectionner les types incomplets',
+      loading: 'Chargement...',
+      area: 'Zone :',
+      batchSize: 'Taille du lot',
+      delayMs: 'Pause (ms)',
+      markSelected: 'Marquer la sélection ({n})',
+      unmarkSelected: 'Démarquer la sélection ({n})',
+      stop: 'Arrêter',
+      fixInvalid: 'Corriger les marques invalides ({n})',
+      restoreBackup: 'Restaurer la sauvegarde',
+      refresh: 'Actualiser',
+      reloadPage: 'Recharger la page',
+      verbose: 'Détaillé',
+      signedIn: 'Connecté :',
+      yes: 'oui',
+      signInFirst: 'NON - connectez-vous d\'abord sur le site',
+      markable: 'Marqueurs cochables :',
+      markableOf: '{n} sur {total}',
+      foundInAccount: 'Trouvés dans votre compte :',
+      invalidMarks: 'Marques invalides :',
+      openMarkersTab: 'Ouvrez l\'onglet des marqueurs du site pour lire ses catégories.',
+      confirmUnmark: 'Marquer {n} marqueurs sélectionnés comme NON trouvés ?',
+      confirmRestore: 'Restaurer votre liste de trouvés à la sauvegarde du {time} ({n} marqueurs) ?',
+      confirmFix: 'Retirer {n} marques que le site n\'autorise pas ?',
+      fetchingMarkers: 'Téléchargement du fichier principal des marqueurs...',
+      loadedMarkers: '{n} marqueurs chargés.',
+      retrying: 'Firestore a répondu {status}, nouvel essai dans {s} s.',
+      readFoundFailed: 'Impossible de lire vos marqueurs trouvés : {msg}',
+      loadFailed: 'Impossible de charger les données des marqueurs : {msg}',
+      layoutFailed: 'Impossible de lire les catégories de {name}.',
+      noBackup: 'Aucune sauvegarde enregistrée.',
+      restoring: 'Restauration de la sauvegarde : +{add}, -{remove}.',
+      noInvalid: 'Aucune marque invalide dans votre compte.',
+      alreadyRunning: 'Déjà en cours.',
+      nothingToDo: 'Rien à faire.',
+      opStart: '{op} : {n} marqueurs en {b} lots.',
+      opStopped: 'Arrêté à {done}/{total}.',
+      opDone: '{op} terminé : {n} marqueurs.',
+      reloadNeeded: 'La carte n\'a pas pu se mettre à jour seule. Rechargez la page pour voir le nouvel état.',
+      opFailed: '{op} a échoué : {msg}',
+      stopRequested: 'Arrêt demandé.',
+      refreshed: 'État du compte actualisé.',
+      panelMissing: 'Le panneau du site n\'est pas apparu. Ouvrez l\'onglet des marqueurs et cliquez sur Actualiser.',
+      saveOptsFailed: 'Impossible d\'enregistrer les options : {msg}',
+      saveBackupFailed: 'Impossible d\'enregistrer la sauvegarde : {msg}',
+      batchCommitted: 'Lot validé ({done}/{total}).',
+      opMark: 'Marquer',
+      opUnmark: 'Démarquer',
+      opRestoreAdd: 'Restauration (ajout)',
+      opRestoreRemove: 'Restauration (retrait)',
+      opFix: 'Corriger les marques invalides',
+      mapFallback: 'carte {mid}',
+    },
+    de: {
+      autoHideFound: 'Gefundene Marker automatisch ausblenden',
+      selectIncomplete: 'Unvollständige Typen auswählen',
+      loading: 'Lädt...',
+      area: 'Gebiet:',
+      batchSize: 'Stapelgröße',
+      delayMs: 'Pause (ms)',
+      markSelected: 'Auswahl markieren ({n})',
+      unmarkSelected: 'Markierung der Auswahl aufheben ({n})',
+      stop: 'Stopp',
+      fixInvalid: 'Ungültige Markierungen korrigieren ({n})',
+      restoreBackup: 'Sicherung wiederherstellen',
+      refresh: 'Aktualisieren',
+      reloadPage: 'Seite neu laden',
+      verbose: 'Ausführlich',
+      signedIn: 'Angemeldet:',
+      yes: 'ja',
+      signInFirst: 'NEIN - zuerst auf der Seite anmelden',
+      markable: 'Markierbare Marker:',
+      markableOf: '{n} von {total}',
+      foundInAccount: 'In deinem Konto gefunden:',
+      invalidMarks: 'Ungültige Markierungen:',
+      openMarkersTab: 'Öffne den Marker-Tab der Seite, damit die Kategorien gelesen werden können.',
+      confirmUnmark: '{n} ausgewählte Marker als NICHT gefunden markieren?',
+      confirmRestore: 'Deine Fundliste auf die Sicherung vom {time} ({n} Marker) zurücksetzen?',
+      confirmFix: '{n} Markierungen entfernen, die die Seite nicht erlaubt?',
+      fetchingMarkers: 'Marker-Hauptdatei wird geladen...',
+      loadedMarkers: '{n} Marker geladen.',
+      retrying: 'Firestore antwortete {status}, neuer Versuch in {s} s.',
+      readFoundFailed: 'Deine gefundenen Marker konnten nicht gelesen werden: {msg}',
+      loadFailed: 'Die Markerdaten konnten nicht geladen werden: {msg}',
+      layoutFailed: 'Die Kategorien von {name} konnten nicht gelesen werden.',
+      noBackup: 'Noch keine Sicherung gespeichert.',
+      restoring: 'Sicherung wird wiederhergestellt: +{add}, -{remove}.',
+      noInvalid: 'Keine ungültigen Markierungen in deinem Konto.',
+      alreadyRunning: 'Läuft bereits.',
+      nothingToDo: 'Nichts zu tun.',
+      opStart: '{op}: {n} Marker in {b} Stapeln.',
+      opStopped: 'Bei {done}/{total} gestoppt.',
+      opDone: '{op} fertig: {n} Marker.',
+      reloadNeeded: 'Die Karte konnte sich nicht selbst aktualisieren. Lade die Seite neu, um den neuen Stand zu sehen.',
+      opFailed: '{op} fehlgeschlagen: {msg}',
+      stopRequested: 'Stopp angefordert.',
+      refreshed: 'Kontostatus aktualisiert.',
+      panelMissing: 'Das Seitenpanel ist nicht erschienen. Öffne den Marker-Tab und klicke auf Aktualisieren.',
+      saveOptsFailed: 'Optionen konnten nicht gespeichert werden: {msg}',
+      saveBackupFailed: 'Die Sicherung konnte nicht gespeichert werden: {msg}',
+      batchCommitted: 'Stapel übernommen ({done}/{total}).',
+      opMark: 'Markieren',
+      opUnmark: 'Markierung aufheben',
+      opRestoreAdd: 'Wiederherstellen (hinzufügen)',
+      opRestoreRemove: 'Wiederherstellen (entfernen)',
+      opFix: 'Ungültige Markierungen korrigieren',
+      mapFallback: 'Karte {mid}',
+    },
+    pt: {
+      autoHideFound: 'Ocultar marcadores encontrados automaticamente',
+      selectIncomplete: 'Selecionar tipos incompletos',
+      loading: 'A carregar...',
+      area: 'Área:',
+      batchSize: 'Tamanho do lote',
+      delayMs: 'Pausa (ms)',
+      markSelected: 'Marcar seleção ({n})',
+      unmarkSelected: 'Desmarcar seleção ({n})',
+      stop: 'Parar',
+      fixInvalid: 'Corrigir marcas inválidas ({n})',
+      restoreBackup: 'Restaurar cópia',
+      refresh: 'Atualizar',
+      reloadPage: 'Recarregar página',
+      verbose: 'Detalhado',
+      signedIn: 'Sessão iniciada:',
+      yes: 'sim',
+      signInFirst: 'NÃO - inicie sessão no site primeiro',
+      markable: 'Marcadores marcáveis:',
+      markableOf: '{n} de {total}',
+      foundInAccount: 'Encontrados na sua conta:',
+      invalidMarks: 'Marcas inválidas:',
+      openMarkersTab: 'Abra o separador de marcadores do site para ler as suas categorias.',
+      confirmUnmark: 'Marcar {n} marcadores selecionados como NÃO encontrados?',
+      confirmRestore: 'Restaurar a sua lista de encontrados para a cópia de {time} ({n} marcadores)?',
+      confirmFix: 'Remover {n} marcas que o site não permite?',
+      fetchingMarkers: 'A descarregar o ficheiro mestre de marcadores...',
+      loadedMarkers: '{n} marcadores carregados.',
+      retrying: 'O Firestore respondeu {status}, nova tentativa em {s} s.',
+      readFoundFailed: 'Não foi possível ler os seus marcadores encontrados: {msg}',
+      loadFailed: 'Não foi possível carregar os dados dos marcadores: {msg}',
+      layoutFailed: 'Não foi possível ler as categorias de {name}.',
+      noBackup: 'Ainda não há nenhuma cópia guardada.',
+      restoring: 'A restaurar cópia: +{add}, -{remove}.',
+      noInvalid: 'Não há marcas inválidas na sua conta.',
+      alreadyRunning: 'Já está a decorrer.',
+      nothingToDo: 'Nada a fazer.',
+      opStart: '{op}: {n} marcadores em {b} lotes.',
+      opStopped: 'Parado em {done}/{total}.',
+      opDone: '{op} concluído: {n} marcadores.',
+      reloadNeeded: 'O mapa não conseguiu atualizar-se sozinho. Recarregue a página para ver o novo estado.',
+      opFailed: '{op} falhou: {msg}',
+      stopRequested: 'Paragem pedida.',
+      refreshed: 'Estado da conta atualizado.',
+      panelMissing: 'O painel do site não apareceu. Abra o separador de marcadores e prima Atualizar.',
+      saveOptsFailed: 'Não foi possível guardar as opções: {msg}',
+      saveBackupFailed: 'Não foi possível guardar a cópia: {msg}',
+      batchCommitted: 'Lote confirmado ({done}/{total}).',
+      opMark: 'Marcar',
+      opUnmark: 'Desmarcar',
+      opRestoreAdd: 'Restaurar (adicionar)',
+      opRestoreRemove: 'Restaurar (remover)',
+      opFix: 'Corrigir marcas inválidas',
+      mapFallback: 'mapa {mid}',
+    },
+    id: {
+      autoHideFound: 'Sembunyikan penanda yang ditemukan otomatis',
+      selectIncomplete: 'Pilih tipe yang belum lengkap',
+      loading: 'Memuat...',
+      area: 'Area:',
+      batchSize: 'Ukuran batch',
+      delayMs: 'Jeda (ms)',
+      markSelected: 'Tandai pilihan ({n})',
+      unmarkSelected: 'Batalkan tanda pilihan ({n})',
+      stop: 'Berhenti',
+      fixInvalid: 'Perbaiki tanda tidak valid ({n})',
+      restoreBackup: 'Pulihkan cadangan',
+      refresh: 'Segarkan',
+      reloadPage: 'Muat ulang halaman',
+      verbose: 'Rinci',
+      signedIn: 'Sudah masuk:',
+      yes: 'ya',
+      signInFirst: 'TIDAK - masuk dulu di situs',
+      markable: 'Penanda yang bisa ditandai:',
+      markableOf: '{n} dari {total}',
+      foundInAccount: 'Ditemukan di akunmu:',
+      invalidMarks: 'Tanda tidak valid:',
+      openMarkersTab: 'Buka tab penanda di situs agar kategorinya bisa dibaca.',
+      confirmUnmark: 'Tandai {n} penanda terpilih sebagai BELUM ditemukan?',
+      confirmRestore: 'Pulihkan daftar temuanmu ke cadangan tanggal {time} ({n} penanda)?',
+      confirmFix: 'Hapus {n} tanda yang tidak diizinkan situs?',
+      fetchingMarkers: 'Mengunduh berkas utama penanda...',
+      loadedMarkers: '{n} penanda dimuat.',
+      retrying: 'Firestore menjawab {status}, mencoba lagi dalam {s} dtk.',
+      readFoundFailed: 'Tidak bisa membaca penanda yang kamu temukan: {msg}',
+      loadFailed: 'Tidak bisa memuat data penanda: {msg}',
+      layoutFailed: 'Tidak bisa membaca kategori {name}.',
+      noBackup: 'Belum ada cadangan tersimpan.',
+      restoring: 'Memulihkan cadangan: +{add}, -{remove}.',
+      noInvalid: 'Tidak ada tanda tidak valid di akunmu.',
+      alreadyRunning: 'Sedang berjalan.',
+      nothingToDo: 'Tidak ada yang dikerjakan.',
+      opStart: '{op}: {n} penanda dalam {b} batch.',
+      opStopped: 'Berhenti di {done}/{total}.',
+      opDone: '{op} selesai: {n} penanda.',
+      reloadNeeded: 'Peta tidak bisa memperbarui diri. Muat ulang halaman untuk melihat keadaan baru.',
+      opFailed: '{op} gagal: {msg}',
+      stopRequested: 'Permintaan berhenti dikirim.',
+      refreshed: 'Status akun diperbarui.',
+      panelMissing: 'Panel situs tidak muncul. Buka tab penanda lalu tekan Segarkan.',
+      saveOptsFailed: 'Tidak bisa menyimpan opsi: {msg}',
+      saveBackupFailed: 'Tidak bisa menyimpan cadangan: {msg}',
+      batchCommitted: 'Batch tersimpan ({done}/{total}).',
+      opMark: 'Tandai',
+      opUnmark: 'Batalkan tanda',
+      opRestoreAdd: 'Pulihkan (tambah)',
+      opRestoreRemove: 'Pulihkan (hapus)',
+      opFix: 'Perbaiki tanda tidak valid',
+      mapFallback: 'peta {mid}',
+    },
+    ru: {
+      autoHideFound: 'Автоматически скрывать найденные маркеры',
+      selectIncomplete: 'Выбрать незавершённые типы',
+      loading: 'Загрузка...',
+      area: 'Область:',
+      batchSize: 'Размер пакета',
+      delayMs: 'Пауза (мс)',
+      markSelected: 'Отметить выбранное ({n})',
+      unmarkSelected: 'Снять отметку с выбранного ({n})',
+      stop: 'Стоп',
+      fixInvalid: 'Исправить недопустимые отметки ({n})',
+      restoreBackup: 'Восстановить копию',
+      refresh: 'Обновить',
+      reloadPage: 'Перезагрузить страницу',
+      verbose: 'Подробно',
+      signedIn: 'Вход выполнен:',
+      yes: 'да',
+      signInFirst: 'НЕТ - сначала войдите на сайте',
+      markable: 'Отмечаемые маркеры:',
+      markableOf: '{n} из {total}',
+      foundInAccount: 'Найдено в вашем аккаунте:',
+      invalidMarks: 'Недопустимые отметки:',
+      openMarkersTab: 'Откройте вкладку маркеров на сайте, чтобы прочитать категории.',
+      confirmUnmark: 'Отметить {n} выбранных маркеров как НЕ найденные?',
+      confirmRestore: 'Восстановить список найденного из копии от {time} ({n} маркеров)?',
+      confirmFix: 'Удалить {n} отметок, которые сайт не допускает?',
+      fetchingMarkers: 'Загрузка основного файла маркеров...',
+      loadedMarkers: 'Загружено маркеров: {n}.',
+      retrying: 'Firestore ответил {status}, повтор через {s} с.',
+      readFoundFailed: 'Не удалось прочитать ваши найденные маркеры: {msg}',
+      loadFailed: 'Не удалось загрузить данные маркеров: {msg}',
+      layoutFailed: 'Не удалось прочитать категории: {name}.',
+      noBackup: 'Копия ещё не сохранена.',
+      restoring: 'Восстановление копии: +{add}, -{remove}.',
+      noInvalid: 'В вашем аккаунте нет недопустимых отметок.',
+      alreadyRunning: 'Уже выполняется.',
+      nothingToDo: 'Делать нечего.',
+      opStart: '{op}: маркеров {n}, пакетов {b}.',
+      opStopped: 'Остановлено на {done}/{total}.',
+      opDone: '{op} завершено: маркеров {n}.',
+      reloadNeeded: 'Карта не смогла обновиться сама. Перезагрузите страницу, чтобы увидеть новое состояние.',
+      opFailed: '{op} не удалось: {msg}',
+      stopRequested: 'Запрошена остановка.',
+      refreshed: 'Состояние аккаунта обновлено.',
+      panelMissing: 'Панель сайта не появилась. Откройте вкладку маркеров и нажмите Обновить.',
+      saveOptsFailed: 'Не удалось сохранить настройки: {msg}',
+      saveBackupFailed: 'Не удалось сохранить копию: {msg}',
+      batchCommitted: 'Пакет записан ({done}/{total}).',
+      opMark: 'Отметить',
+      opUnmark: 'Снять отметку',
+      opRestoreAdd: 'Восстановление (добавить)',
+      opRestoreRemove: 'Восстановление (убрать)',
+      opFix: 'Исправить недопустимые отметки',
+      mapFallback: 'карта {mid}',
+    },
+    zh: {
+      autoHideFound: '自动隐藏已找到的标点',
+      selectIncomplete: '选择未完成的类型',
+      loading: '加载中...',
+      area: '区域：',
+      batchSize: '批次大小',
+      delayMs: '间隔（毫秒）',
+      markSelected: '标记所选（{n}）',
+      unmarkSelected: '取消标记所选（{n}）',
+      stop: '停止',
+      fixInvalid: '修复无效标记（{n}）',
+      restoreBackup: '恢复备份',
+      refresh: '刷新',
+      reloadPage: '重新加载页面',
+      verbose: '详细',
+      signedIn: '已登录：',
+      yes: '是',
+      signInFirst: '否 - 请先在网站上登录',
+      markable: '可标记的标点：',
+      markableOf: '{n} / {total}',
+      foundInAccount: '账号中已找到：',
+      invalidMarks: '无效标记：',
+      openMarkersTab: '请打开网站的标点标签页，以便读取其分类。',
+      confirmUnmark: '将所选的 {n} 个标点标记为未找到？',
+      confirmRestore: '将已找到列表恢复到 {time} 的备份（{n} 个标点）？',
+      confirmFix: '移除 {n} 个网站不允许的标记？',
+      fetchingMarkers: '正在获取标点主文件...',
+      loadedMarkers: '已加载 {n} 个标点。',
+      retrying: 'Firestore 返回 {status}，{s} 秒后重试。',
+      readFoundFailed: '无法读取你已找到的标点：{msg}',
+      loadFailed: '无法加载标点数据：{msg}',
+      layoutFailed: '无法读取 {name} 的分类。',
+      noBackup: '尚未保存任何备份。',
+      restoring: '正在恢复备份：+{add}，-{remove}。',
+      noInvalid: '你的账号中没有无效标记。',
+      alreadyRunning: '正在运行。',
+      nothingToDo: '无需处理。',
+      opStart: '{op}：{n} 个标点，共 {b} 批。',
+      opStopped: '已在 {done}/{total} 处停止。',
+      opDone: '{op}完成：{n} 个标点。',
+      reloadNeeded: '地图无法自动刷新。请重新加载页面以查看新状态。',
+      opFailed: '{op}失败：{msg}',
+      stopRequested: '已请求停止。',
+      refreshed: '账号状态已刷新。',
+      panelMissing: '网站面板未出现。请打开标点标签页并点击刷新。',
+      saveOptsFailed: '无法保存选项：{msg}',
+      saveBackupFailed: '无法保存备份：{msg}',
+      batchCommitted: '批次已提交（{done}/{total}）。',
+      opMark: '标记',
+      opUnmark: '取消标记',
+      opRestoreAdd: '恢复（添加）',
+      opRestoreRemove: '恢复（移除）',
+      opFix: '修复无效标记',
+      mapFallback: '地图 {mid}',
+    },
+    ja: {
+      autoHideFound: '発見済みマーカーを自動で非表示',
+      selectIncomplete: '未完了のタイプを選択',
+      loading: '読み込み中...',
+      area: 'エリア:',
+      batchSize: 'バッチサイズ',
+      delayMs: '間隔（ms）',
+      markSelected: '選択をマーク（{n}）',
+      unmarkSelected: '選択のマークを解除（{n}）',
+      stop: '停止',
+      fixInvalid: '無効なマークを修正（{n}）',
+      restoreBackup: 'バックアップを復元',
+      refresh: '更新',
+      reloadPage: 'ページを再読み込み',
+      verbose: '詳細',
+      signedIn: 'ログイン済み:',
+      yes: 'はい',
+      signInFirst: 'いいえ - 先にサイトでログインしてください',
+      markable: 'マーク可能なマーカー:',
+      markableOf: '{n} / {total}',
+      foundInAccount: 'アカウントの発見済み:',
+      invalidMarks: '無効なマーク:',
+      openMarkersTab: 'カテゴリを読み取るため、サイトのマーカータブを開いてください。',
+      confirmUnmark: '選択した {n} 件のマーカーを未発見にしますか？',
+      confirmRestore: '発見済みリストを {time} のバックアップ（{n} 件）に復元しますか？',
+      confirmFix: 'サイトが許可していないマーク {n} 件を削除しますか？',
+      fetchingMarkers: 'マーカーのマスターファイルを取得中...',
+      loadedMarkers: '{n} 件のマーカーを読み込みました。',
+      retrying: 'Firestore が {status} を返しました。{s} 秒後に再試行します。',
+      readFoundFailed: '発見済みマーカーを読み取れませんでした: {msg}',
+      loadFailed: 'マーカーデータを読み込めませんでした: {msg}',
+      layoutFailed: '{name} のカテゴリを読み取れませんでした。',
+      noBackup: 'バックアップはまだ保存されていません。',
+      restoring: 'バックアップを復元中: +{add}、-{remove}。',
+      noInvalid: 'アカウントに無効なマークはありません。',
+      alreadyRunning: 'すでに実行中です。',
+      nothingToDo: '対象がありません。',
+      opStart: '{op}: {n} 件を {b} バッチで処理します。',
+      opStopped: '{done}/{total} で停止しました。',
+      opDone: '{op}が完了: {n} 件。',
+      reloadNeeded: 'マップを自動更新できませんでした。新しい状態を見るにはページを再読み込みしてください。',
+      opFailed: '{op}に失敗しました: {msg}',
+      stopRequested: '停止を要求しました。',
+      refreshed: 'アカウントの状態を更新しました。',
+      panelMissing: 'サイトのパネルが表示されませんでした。マーカータブを開いて更新を押してください。',
+      saveOptsFailed: '設定を保存できませんでした: {msg}',
+      saveBackupFailed: 'バックアップを保存できませんでした: {msg}',
+      batchCommitted: 'バッチを書き込みました（{done}/{total}）。',
+      opMark: 'マーク',
+      opUnmark: 'マーク解除',
+      opRestoreAdd: '復元（追加）',
+      opRestoreRemove: '復元（削除）',
+      opFix: '無効なマークを修正',
+      mapFallback: 'マップ {mid}',
+    },
+    ko: {
+      autoHideFound: '찾은 마커 자동 숨기기',
+      selectIncomplete: '미완료 유형 선택',
+      loading: '불러오는 중...',
+      area: '지역:',
+      batchSize: '배치 크기',
+      delayMs: '간격(ms)',
+      markSelected: '선택 항목 표시({n})',
+      unmarkSelected: '선택 항목 표시 해제({n})',
+      stop: '중지',
+      fixInvalid: '잘못된 표시 수정({n})',
+      restoreBackup: '백업 복원',
+      refresh: '새로고침',
+      reloadPage: '페이지 다시 불러오기',
+      verbose: '상세',
+      signedIn: '로그인됨:',
+      yes: '예',
+      signInFirst: '아니요 - 먼저 사이트에서 로그인하세요',
+      markable: '표시 가능한 마커:',
+      markableOf: '{n} / {total}',
+      foundInAccount: '계정에서 찾음:',
+      invalidMarks: '잘못된 표시:',
+      openMarkersTab: '카테고리를 읽을 수 있도록 사이트의 마커 탭을 여세요.',
+      confirmUnmark: '선택한 마커 {n}개를 찾지 않음으로 표시할까요?',
+      confirmRestore: '찾은 목록을 {time} 백업({n}개 마커)으로 복원할까요?',
+      confirmFix: '사이트에서 허용하지 않는 표시 {n}개를 제거할까요?',
+      fetchingMarkers: '마커 마스터 파일을 가져오는 중...',
+      loadedMarkers: '마커 {n}개를 불러왔습니다.',
+      retrying: 'Firestore가 {status}을(를) 반환했습니다. {s}초 후 다시 시도합니다.',
+      readFoundFailed: '찾은 마커를 읽을 수 없습니다: {msg}',
+      loadFailed: '마커 데이터를 불러올 수 없습니다: {msg}',
+      layoutFailed: '{name}의 카테고리를 읽을 수 없습니다.',
+      noBackup: '저장된 백업이 아직 없습니다.',
+      restoring: '백업 복원 중: +{add}, -{remove}.',
+      noInvalid: '계정에 잘못된 표시가 없습니다.',
+      alreadyRunning: '이미 실행 중입니다.',
+      nothingToDo: '할 일이 없습니다.',
+      opStart: '{op}: 마커 {n}개, {b}개 배치.',
+      opStopped: '{done}/{total}에서 중지됨.',
+      opDone: '{op} 완료: 마커 {n}개.',
+      reloadNeeded: '지도가 스스로 갱신되지 못했습니다. 새 상태를 보려면 페이지를 다시 불러오세요.',
+      opFailed: '{op} 실패: {msg}',
+      stopRequested: '중지를 요청했습니다.',
+      refreshed: '계정 상태를 새로고침했습니다.',
+      panelMissing: '사이트 패널이 나타나지 않았습니다. 마커 탭을 열고 새로고침을 누르세요.',
+      saveOptsFailed: '옵션을 저장할 수 없습니다: {msg}',
+      saveBackupFailed: '백업을 저장할 수 없습니다: {msg}',
+      batchCommitted: '배치 기록 완료({done}/{total}).',
+      opMark: '표시',
+      opUnmark: '표시 해제',
+      opRestoreAdd: '복원(추가)',
+      opRestoreRemove: '복원(제거)',
+      opFix: '잘못된 표시 수정',
+      mapFallback: '지도 {mid}',
+    },
+  };
+
+  let lang = 'en';
+
+  function detectLang() {
+    const control = document.getElementById('select-lang')?.closest('.MuiFormControl-root');
+    const code = control?.querySelector('input.MuiSelect-nativeInput')?.value || document.documentElement.lang;
+    const base = String(code || '').toLowerCase().split('-')[0];
+    return I18N[base] ? base : 'en';
   }
 
-  // -- state ------------------------------------------------------------------
-  let markers   = [];              // [{id, type, mid}]
-  let typeIndex = {};              // type -> count
-  let midIndex  = {};              // mid  -> count
-  let catNames  = {};              // "o17" -> "Common Chest"
-  let midNames  = {};              // 2 -> "Teyvat"
-  let groupOf   = {};              // "o17" -> "chest", "o29" -> "local", ...
-  let done      = new Set();       // ids already attempted/marked
-  let running   = false;
-  let pauseFlag = false;
-  let stopFlag  = false;
-  let totalDone = 0;
-  let totalGoal = 0;
+  function t(key, vars = {}) {
+    const template = I18N[lang]?.[key] ?? I18N.en[key] ?? key;
+    return template.replace(/\{(\w+)\}/g, (_, name) => vars[name] ?? '');
+  }
 
-  // -- helpers ----------------------------------------------------------------
+  let rows        = [];
+  let rowById     = new Map();
+  let idsByMidType = new Map();
+  let found       = new Set();
+  let layouts     = {};
+  let mapOptions  = [];
+  let selectedMid = null;
+  let selected    = new Set();
+  let collapsedCats = new Set();
+  let autoHideFound = false;
+  let syncLock    = 0;
+  let switching   = false;
+  let lastTypeSelected = null;
+  let pullTimer   = null;
+  let reloadCount = 0;
+  let session     = null;
+  let signedIn    = false;
+  let busy        = false;
+  let stopFlag    = false;
+  let verbose     = false;
+
+  const isMarkable = row => row.level >= MIN_MARKABLE_LEVEL && !NOT_COLLECTIBLE_TYPES.has(row.type);
   const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const $ = id => document.getElementById(id);
+
+  async function waitFor(fn, timeoutMs = 30000, stepMs = 150) {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      const value = fn();
+      if (value) {
+        return value;
+      }
+      await sleep(stepMs);
+    }
+    return null;
+  }
 
   function log(msg, level = 'info') {
-    const tag = '[AutoMark]';
-    if (level === 'error') console.error(tag, msg);
-    else console.log(tag, msg);
-    const el = document.getElementById('am-log');
-    if (!el) return;
+    if (level === 'error') {
+      console.error('[AutoMark]', msg);
+    } else {
+      console.log('[AutoMark]', msg);
+    }
+    const el = $('am-log');
+    if (!el) {
+      return;
+    }
     const line = document.createElement('div');
     line.textContent = `${new Date().toLocaleTimeString()} ${msg}`;
-    if (level === 'error') line.style.color = '#f38ba8';
+    if (level === 'error') {
+      line.className = 'am-err';
+    }
     el.appendChild(line);
     el.scrollTop = el.scrollHeight;
-    while (el.children.length > 400) el.removeChild(el.firstChild);
+    while (el.children.length > 300) {
+      el.removeChild(el.firstChild);
+    }
+  }
+
+  function vlog(msg) {
+    if (verbose) {
+      log(msg);
+    }
   }
 
   function loadOpts() {
-    try { return JSON.parse(localStorage.getItem(STORAGE_OPTS) || '{}'); }
-    catch (e) { return {}; }
-  }
-
-  function saveOpts(opts) {
-    localStorage.setItem(STORAGE_OPTS, JSON.stringify(opts));
-  }
-
-  function loadDone() {
     try {
-      const arr = JSON.parse(localStorage.getItem(STORAGE_DONE) || '[]');
-      done = new Set(arr);
-    } catch (e) { done = new Set(); }
-  }
-
-  function saveDone() {
-    localStorage.setItem(STORAGE_DONE, JSON.stringify([...done]));
-  }
-
-  function getUid() {
-    try { return window._store?.getState?.()?.user?.user?.uid ?? null; }
-    catch (e) { return null; }
-  }
-
-  function isReady() {
-    return typeof window._markAsFound === 'function' && !!window._store;
-  }
-
-  async function waitReady(timeoutMs = 60000) {
-    const start = Date.now();
-    while (Date.now() - start < timeoutMs) {
-      if (isReady()) return true;
-      await sleep(150);
+      return JSON.parse(localStorage.getItem(STORAGE_OPTS) || '{}');
+    } catch (e) {
+      return {};
     }
-    return false;
   }
 
-  // -- data load --------------------------------------------------------------
-  async function loadMarkers(force = false) {
-    dlog('loadMarkers called', { force });
-    if (!force) {
-      try {
-        const cached = JSON.parse(localStorage.getItem(STORAGE_DATA) || 'null');
-        if (cached?.length) {
-          markers = cached;
-          rebuildIndexes();
-          log(`Loaded ${markers.length} markers from cache.`);
-          dlog('cache hit', { count: markers.length, firstRow: markers[0], lastRow: markers[markers.length-1] });
-          return;
-        } else {
-          dlog('cache miss or empty');
-        }
-      } catch (e) {
-        dlog('cache parse error', e.message);
-      }
-    }
-    log('Fetching master markers file (~3MB)...');
-    dlog('fetch GET', MARKER_URL);
-    const res  = await fetch(MARKER_URL, { credentials: 'omit' });
-    dlog('fetch response', { status: res.status, ok: res.ok, type: res.headers.get('content-type') });
-    const json = await res.json();
-    dlog('parsed JSON', { keys: Object.keys(json), headers: json?.headers, dataLen: json?.data?.length });
-    if (!json?.data || !json?.headers) {
-      throw new Error('Unexpected payload shape from markers_all.v5.json');
-    }
-    const idIdx   = json.headers.indexOf('id');
-    const typeIdx = json.headers.indexOf('type');
-    const midIdx  = json.headers.indexOf('mid');
-    dlog('column indexes', { idIdx, typeIdx, midIdx });
-    markers = json.data.map(row => ({
-      id:   row[idIdx],
-      type: row[typeIdx],
-      mid:  row[midIdx],
-    }));
-    rebuildIndexes();
+  function saveOpts() {
+    const opts = {
+      mid:      selectedMid,
+      selected: [...selected],
+      collapsed: [...collapsedCats],
+      autoHideFound,
+      batch:    Number($('am-batch').value),
+      delay:    Number($('am-delay').value),
+    };
     try {
-      localStorage.setItem(STORAGE_DATA, JSON.stringify(markers));
-      dlog('cache written', { bytes: localStorage.getItem(STORAGE_DATA).length });
+      localStorage.setItem(STORAGE_OPTS, JSON.stringify(opts));
+    } catch (e) {
+      log(t('saveOptsFailed', { msg: e.message }), 'error');
     }
-    catch (e) { log(`Cache write failed (probably quota): ${e.message}`, 'error'); }
-    log(`Fetched ${markers.length} markers across ${Object.keys(typeIndex).length} types.`);
   }
 
-  // Extract human-readable category and map names from the loaded site bundle.
-  // The bundle hash changes on each release, so we discover the URL from the DOM.
-  async function loadCategoryNames(force = false) {
-    dlog('loadCategoryNames called', { force });
-    if (!force) {
-      try {
-        const cached = JSON.parse(localStorage.getItem(STORAGE_NAMES) || 'null');
-        if (cached?.cat && cached?.mid && cached?.groupOf) {
-          catNames = cached.cat;
-          midNames = cached.mid;
-          groupOf  = cached.groupOf;
-          dlog('names cache hit', { cat: Object.keys(catNames).length, mid: Object.keys(midNames).length, groups: Object.keys(groupOf).length });
+  // -- auth and Firestore -----------------------------------------------------
+  function readAuthRecord() {
+    return new Promise((resolve, reject) => {
+      const open = indexedDB.open('firebaseLocalStorageDb');
+      open.onerror = () => reject(open.error);
+      open.onsuccess = () => {
+        const db = open.result;
+        if (!db.objectStoreNames.contains('firebaseLocalStorage')) {
+          db.close();
+          resolve(null);
           return;
-        } else {
-          dlog('names cache missing or incomplete', { has: cached ? Object.keys(cached) : null });
         }
-      } catch (e) { dlog('names cache parse error', e.message); }
-    }
-    const scripts = [...document.querySelectorAll('script[src]')];
-    const scriptEl = scripts.find(
-      s => /\/_next\/static\/chunks\/pages\/_app-[a-f0-9]+\.js/.test(s.src)
-    );
-    dlog('script search', { totalScripts: scripts.length, matchedSrc: scriptEl?.src });
-    if (!scriptEl) { log('Could not find _app bundle to read names from.', 'error'); return; }
-    log('Fetching site bundle for category names...');
-    dlog('fetch GET bundle', scriptEl.src);
-    const res  = await fetch(scriptEl.src);
-    const code = await res.text();
-    dlog('bundle fetched', { status: res.status, bytes: code.length });
-
-    // English-only marker name block: '"en":{"o2":"Statue of The Seven",...}'
-    // Walk brace-balanced from the opening '{' so we don't bleed into the next language.
-    const anchorKey = code.indexOf('"en":{"o2":');
-    dlog('English names anchor', { anchorKey });
-    if (anchorKey < 0) { log('Could not locate English names block.', 'error'); return; }
-    const openIdx = anchorKey + '"en":'.length;
-    const region  = sliceBraceBalanced(code, openIdx);
-    dlog('English region sliced', { regionBytes: region.length });
-    catNames = parseOidObject(region);
-    dlog('catNames parsed', { count: Object.keys(catNames).length, samples: { o17: catNames.o17, o5: catNames.o5, o44: catNames.o44 } });
-
-    // Map names: the English i18n only stores OVERRIDES for renamed regions,
-    // so most mids (Teyvat, Enkanomiya, etc.) are not in there. Start from a
-    // hardcoded baseline and let the i18n block overwrite any of those.
-    const mid = { ...KNOWN_MID_NAMES };
-    const enLangIdx = code.indexOf('en:{lang:"English"');
-    if (enLangIdx > 0) {
-      const enBlock = sliceBraceBalanced(code, enLangIdx + 'en:'.length);
-      const mapAnchor = enBlock.indexOf('map:{');
-      if (mapAnchor >= 0) {
-        const mapBlock = sliceBraceBalanced(enBlock, mapAnchor + 'map:'.length);
-        const mre = /(?:^|[{,])(\d+):"((?:\\.|[^"\\])*)"/g;
-        let mm;
-        while ((mm = mre.exec(mapBlock)) !== null) {
-          mid[mm[1]] = decodeJsString(mm[2]);
-        }
-      }
-    }
-    midNames = mid;
-
-    // Marker-group table: `JSON.parse('{"2":{"o2":1,...},"7":{...},...}')`.
-    // Same bundle, separate call. Anchor on the very specific opening literal.
-    const gAnchor = `JSON.parse('{"2":{"o2":1,"o3":1,`;
-    const gStart  = code.indexOf(gAnchor);
-    dlog('group table anchor', { gStart });
-    const gFresh = {};
-    if (gStart >= 0) {
-      const literalStart = gStart + "JSON.parse('".length;
-      let gEnd = -1;
-      for (let i = literalStart; i < code.length; i++) {
-        const ch = code[i];
-        if (ch === '\\') { i++; continue; }
-        if (ch === "'") { gEnd = i; break; }
-      }
-      if (gEnd > 0) {
-        try {
-          // Decode JS string escapes (\" -> ", \\ -> \) before JSON.parse.
-          const jsonStr = code.slice(literalStart, gEnd)
-            .replace(/\\"/g, '"').replace(/\\'/g, "'").replace(/\\\\/g, '\\');
-          const eh = JSON.parse(jsonStr);
-          dlog('eh parsed', { mids: Object.keys(eh), entriesInMid2: Object.keys(eh['2'] || {}).length });
-          const unknownCodes = new Set();
-          for (const mm of Object.keys(eh)) {
-            for (const [o, codeNum] of Object.entries(eh[mm])) {
-              const name = GROUP_CODE_TO_NAME[codeNum];
-              if (name) { if (!gFresh[o]) gFresh[o] = name; }
-              else unknownCodes.add(codeNum);
-            }
+        const query = db.transaction('firebaseLocalStorage').objectStore('firebaseLocalStorage').getAll();
+        query.onerror = () => {
+          db.close();
+          reject(query.error);
+        };
+        query.onsuccess = () => {
+          db.close();
+          const row = query.result.find(r => String(r.fbase_key).startsWith('firebase:authUser:'));
+          if (!row) {
+            resolve(null);
+            return;
           }
-          if (unknownCodes.size) dlog('unknown group codes encountered', [...unknownCodes]);
-        } catch (e) {
-          log(`Could not parse group table: ${e.message}`, 'error');
-          dlog('group parse stack', e.stack);
-        }
-      }
-    }
-    groupOf = gFresh;
-
-    try {
-      localStorage.setItem(STORAGE_NAMES, JSON.stringify({ cat: catNames, mid, groupOf }));
-    } catch (e) {}
-    log(`Loaded ${Object.keys(catNames).length} category names, ${Object.keys(mid).length} map names, ${Object.keys(groupOf).length} group memberships.`);
+          resolve({
+            apiKey: row.fbase_key.split(':')[2],
+            uid: row.value.uid,
+            refreshToken: row.value.stsTokenManager.refreshToken,
+            accessToken: row.value.stsTokenManager.accessToken,
+            expirationTime: row.value.stsTokenManager.expirationTime,
+          });
+        };
+      };
+    });
   }
 
-  // Walk forward from `openIdx` (which points at an opening `{`) tracking brace
-  // depth, while ignoring braces that appear inside string literals. Returns
-  // the matched `{...}` substring.
-  function sliceBraceBalanced(src, openIdx) {
-    if (src[openIdx] !== '{') return '';
-    let depth = 0;
-    let inStr = false;
-    for (let i = openIdx; i < src.length; i++) {
-      const ch = src[i];
-      if (inStr) {
-        if (ch === '\\') { i++; continue; }
-        if (ch === '"') inStr = false;
+  async function getSession() {
+    if (session && session.expirationTime - Date.now() > 60000) {
+      return session;
+    }
+    const record = await readAuthRecord();
+    if (!record) {
+      throw new Error('Not signed in');
+    }
+    if (record.expirationTime - Date.now() > 60000) {
+      session = record;
+      return session;
+    }
+    const res = await fetch(`${TOKEN_URL}?key=${record.apiKey}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: record.refreshToken }),
+    });
+    if (!res.ok) {
+      throw new Error(`Token refresh failed (${res.status})`);
+    }
+    const json = await res.json();
+    session = { ...record, accessToken: json.id_token, expirationTime: Date.now() + Number(json.expires_in) * 1000 };
+    return session;
+  }
+
+  async function firestoreFetch(url, init = {}) {
+    for (let attempt = 0; ; attempt++) {
+      const s = await getSession();
+      const res = await fetch(url, {
+        ...init,
+        headers: { Authorization: `Bearer ${s.accessToken}`, 'Content-Type': 'application/json' },
+      });
+      if (res.ok || res.status === 404) {
+        return res;
+      }
+      if (!RETRYABLE_STATUS.has(res.status) || attempt >= 5) {
+        throw new Error(`Firestore ${res.status}: ${(await res.text()).slice(0, 200)}`);
+      }
+      const wait = 1000 * 2 ** attempt;
+      log(t('retrying', { status: res.status, s: wait / 1000 }));
+      await sleep(wait);
+    }
+  }
+
+  async function readFound() {
+    const s = await getSession();
+    const res = await firestoreFetch(`${FIRESTORE_API}${FIRESTORE_DOC}/users/${s.uid}`);
+    if (res.status === 404) {
+      return new Set();
+    }
+    const json = await res.json();
+    const values = json.fields?.markerIds?.arrayValue?.values ?? [];
+    return new Set(values.map(v => v.stringValue));
+  }
+
+  async function commitIds(op, ids) {
+    const s = await getSession();
+    const body = {
+      writes: [{
+        transform: {
+          document: `${FIRESTORE_DOC}/users/${s.uid}`,
+          fieldTransforms: [{ fieldPath: 'markerIds', [op]: { values: ids.map(id => ({ stringValue: id })) } }],
+        },
+      }],
+    };
+    await firestoreFetch(`${FIRESTORE_API}${FIRESTORE_DOC}:commit`, { method: 'POST', body: JSON.stringify(body) });
+  }
+
+  async function refreshFound() {
+    try {
+      found = await readFound();
+      signedIn = true;
+    } catch (e) {
+      signedIn = false;
+      if (e.message !== 'Not signed in') {
+        log(t('readFoundFailed', { msg: e.message }), 'error');
+      }
+    }
+    renderAll();
+  }
+
+  // -- marker data ------------------------------------------------------------
+  async function loadMarkers() {
+    log(t('fetchingMarkers'));
+    const res = await fetch(MARKER_URL, { credentials: 'omit' });
+    const json = await res.json();
+    const idIdx    = json.headers.indexOf('id');
+    const typeIdx  = json.headers.indexOf('type');
+    const midIdx   = json.headers.indexOf('mid');
+    const levelIdx = json.headers.indexOf('level');
+    rows = json.data.map(r => ({ id: String(r[idIdx]), type: r[typeIdx], mid: r[midIdx], level: r[levelIdx] }));
+    rowById = new Map(rows.map(r => [r.id, r]));
+    idsByMidType = new Map();
+    for (const r of rows) {
+      if (!isMarkable(r)) {
         continue;
       }
-      if (ch === '"') { inStr = true; continue; }
-      if (ch === '{') depth++;
-      else if (ch === '}') { depth--; if (depth === 0) return src.slice(openIdx, i + 1); }
-    }
-    return src.slice(openIdx);
-  }
-
-  function parseOidObject(region) {
-    const re = /"(o\d+)":"((?:\\.|[^"\\])*)"/g;
-    const out = {};
-    let m;
-    while ((m = re.exec(region)) !== null) {
-      const decoded = decodeJsString(m[2]);
-      // A handful of entries in the bundle have malformed escapes that even the
-      // site fails to JS-parse cleanly. Drop anything that looks like garbage
-      // (empty, only backslashes/quotes) so the dropdown falls back to "oNNN".
-      if (decoded && !/^[\\"\s]*$/.test(decoded)) {
-        out[m[1]] = decoded;
+      const key = `${r.mid}|${r.type}`;
+      if (!idsByMidType.has(key)) {
+        idsByMidType.set(key, []);
       }
+      idsByMidType.get(key).push(r.id);
     }
-    return out;
+    log(t('loadedMarkers', { n: rows.length }));
   }
 
-  // Map from the bundle's numeric "group code" to a human label. Codes come
-  // from the `eh` table inside the bundle (a JSON.parse'd dict, mid -> {oNNN: code}).
-  // The categorization formulas live in the `ew` array of the same bundle.
-  const GROUP_CODE_TO_NAME = {
-    13:  'chest',         // Common/Exquisite/Precious/Luxurious/Remarkable + Mondstadt/Liyue statue chests
-    186: 'hiddenchest',   // Puzzle Chest (huge bucket: time trials, seelies, mechanisms, etc.)
-    4:   'collection',    // Oculi, Spincrystals, agates, lumenspar, etc.
-    1:   'featured',      // Statues, Teleport Waypoints, Domains, Cities
-    11:  'mineral',
-    10:  'local',         // Local Specialties (Calla Lily, Cor Lapis, ...)
-    50:  'monster',
-    51:  'guide',         // sub-guides
-    426: 'guide',         // main guides (Tree of Dreams etc.)
-    60:  'material',
-    173: 'wood',
-    232: 'fish',
-    273: 'animal',
-  };
-
-  const GROUP_LABELS = {
-    chest:       'Chest',
-    hiddenchest: 'Puzzle Chest',
-    collection:  'Collection',
-    featured:    'Featured (statues / waypoints / domains)',
-    mineral:     'Mineral',
-    local:       'Local Specialties',
-    monster:     'Monster',
-    guide:       'Guide',
-    material:    'Material',
-    wood:        'Wood',
-    fish:        'Fish',
-    animal:      'Animal',
-  };
-
-  // Groups that respawn / aren't worth pre-marking as "found".
-  const DEFAULT_EXCLUDE_GROUPS = ['mineral', 'local', 'monster', 'guide', 'material', 'wood', 'fish', 'animal'];
-
-  // Well-known map ids that don't always appear in the English i18n overrides.
-  // Stays in sync with the site's `eS` definitions table; safe defaults.
-  const KNOWN_MID_NAMES = {
-    2:  'Teyvat',
-    5:  'Golden Apple Archipelago',
-    7:  'Enkanomiya',
-    9:  'The Chasm',
-    12: 'Golden Apple Archipelago (2.x)',
-    33: 'Sumeru (sub-map)',
-    34: 'Sea of Bygone Eras',
-    36: 'Ancient Sacred Mountain',
-    37: 'Temple of Space',
-  };
-
-  // Decode the JS-source escape sequences inside the regex-captured value.
-  function decodeJsString(s) {
-    return s
-      .replace(/\\x([0-9a-fA-F]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
-      .replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
-      .replace(/\\n/g, '\n')
-      .replace(/\\t/g, '\t')
-      .replace(/\\"/g, '"')
-      .replace(/\\'/g, "'")
-      .replace(/\\\\/g, '\\')
-      // collapse non-breaking spaces to regular spaces for tidier dropdowns
-      .replace(/ /g, ' ');
+  // -- reading names, order and maps from the site's own panel -----------------
+  function mapSelectRoot() {
+    return document.querySelector('.MapSelectorIcon')?.closest('.MuiInputBase-root');
   }
 
-  function rebuildIndexes() {
-    typeIndex = {};
-    midIndex  = {};
-    for (const m of markers) {
-      typeIndex[m.type] = (typeIndex[m.type] || 0) + 1;
-      midIndex[m.mid]   = (midIndex[m.mid]  || 0) + 1;
-    }
+  function currentMapMid() {
+    const value = mapSelectRoot()?.querySelector('input.MuiSelect-nativeInput')?.value;
+    return value ? Number(value) : null;
   }
 
-  // -- core loop --------------------------------------------------------------
-  async function runMarking(opts) {
-    dlog('runMarking called', {
-      type: opts.type, mid: opts.mid, delay: opts.delay, conc: opts.conc,
-      skipDone: opts.skipDone, excludeGroups: [...(opts.excludeGroups || [])],
-    });
-    if (!isReady()) {
-      log('Site not ready yet. Try again in a few seconds.', 'error');
-      dlog('isReady=false', { hasMarkAsFound: typeof window._markAsFound, hasStore: !!window._store });
-      return;
+  function openMapSelect() {
+    const trigger = mapSelectRoot()?.querySelector('[role="combobox"], [role="button"], .MuiSelect-select');
+    if (!trigger) {
+      return false;
     }
-    const uid = getUid();
-    dlog('signed-in check', { uid });
-    if (!uid) {
-      log('You are NOT signed in. _markAsFound will silently fail. Sign in via the map UI first.', 'error');
-      return;
+    trigger.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
+    return true;
+  }
+
+  async function readMapOptions() {
+    if (!openMapSelect()) {
+      return [];
     }
-    if (running) { log('Already running.'); return; }
-
-    subscribeToStoreMessages();
-
-    let pool = markers.slice();
-    if (opts.type && opts.type !== '__all__') {
-      pool = pool.filter(m => m.type === opts.type);
+    const first = await waitFor(() => document.querySelector('li[role="option"][data-value]'), 3000);
+    if (!first) {
+      return [];
     }
-    if (opts.mid && opts.mid !== '__all__') {
-      const wantMid = Number(opts.mid);
-      pool = pool.filter(m => m.mid === wantMid);
-    }
-    if (opts.excludeGroups && opts.excludeGroups.size > 0) {
-      const before = pool.length;
-      pool = pool.filter(m => !opts.excludeGroups.has(groupOf[m.type]));
-      log(`Excluded ${before - pool.length} markers by group filter.`);
-    }
-    if (opts.skipDone) {
-      pool = pool.filter(m => !done.has(m.id));
-    }
+    const options = [...document.querySelectorAll('li[role="option"][data-value]')].map(li => ({
+      mid:  Number(li.dataset.value),
+      name: li.textContent.trim(),
+    }));
+    const current = document.querySelector(`li[role="option"][data-value="${currentMapMid()}"]`);
+    (current || first).click();
+    await waitFor(() => !document.querySelector('li[role="option"][data-value]'), 3000);
+    return options;
+  }
 
-    totalGoal = pool.length;
-    totalDone = 0;
-    if (totalGoal === 0) { log('Filter matches nothing to mark.'); unsubscribeFromStoreMessages(); return; }
+  function cleanName(text) {
+    return String(text || '').replace(/ /g, ' ').trim();
+  }
 
-    // Pool breakdown for diagnosis.
-    const groupBreakdown = {};
-    for (const m of pool) {
-      const g = groupOf[m.type] || '<no-group>';
-      groupBreakdown[g] = (groupBreakdown[g] || 0) + 1;
-    }
-    dlog('pool group breakdown', groupBreakdown);
-    dlog('pool first 3 markers', pool.slice(0, 3));
-    dlog('pool last 3 markers', pool.slice(-3));
-
-    log(`Marking ${totalGoal} markers (delay=${opts.delay}ms, conc=${opts.conc}).`);
-    running = true; pauseFlag = false; stopFlag = false;
-    updateProgress();
-
-    const queue = pool.slice();
-    let saveCounter = 0;
-    let callCounter = 0;
-    let errCounter  = 0;
-
-    async function worker(idx) {
-      dlog(`worker ${idx} start`, { queueRemaining: queue.length });
-      while (queue.length > 0) {
-        while (pauseFlag && !stopFlag) await sleep(200);
-        if (stopFlag) { dlog(`worker ${idx} stopping`); return; }
-        const m = queue.shift();
-        if (!m) return;
-        try {
-          callCounter++;
-          if (callCounter <= 5 || callCounter % 50 === 0) {
-            dlog('call _markAsFound', { worker: idx, n: callCounter, id: m.id, type: m.type, group: groupOf[m.type] });
-          }
-          const before = performance.now();
-          const ret = window._markAsFound(m.id, m.type);
-          const elapsed = (performance.now() - before).toFixed(2);
-          if (callCounter <= 5) {
-            dlog('call returned', { id: m.id, returnedType: typeof ret, returned: ret, syncMs: elapsed });
-          }
-          done.add(m.id);
-          totalDone++;
-          saveCounter++;
-          if (saveCounter >= 100) {
-            saveCounter = 0;
-            saveDone();
-            updateProgress();
-          }
-        } catch (e) {
-          errCounter++;
-          log(`Failed id=${m.id}: ${e.message}`, 'error');
-          dlog('mark exception', { id: m.id, type: m.type, stack: e.stack });
-        }
-        if (opts.delay > 0) await sleep(opts.delay);
+  function readLayoutFromDom() {
+    const cats = [];
+    for (const id of CATEGORY_IDS) {
+      const host = $(`marker-cat-${id}`);
+      if (!host) {
+        continue;
       }
-      dlog(`worker ${idx} done`);
+      const types = [...host.querySelectorAll('button[data-testid^="btn-o"]')].map(btn => ({
+        oid:  btn.dataset.testid.slice(4),
+        name: cleanName(btn.querySelector(':scope > span:not(.MuiButton-icon):not(.MuiTouchRipple-root)')?.textContent || btn.title),
+        icon: btn.querySelector('img')?.src || '',
+      }));
+      cats.push({ id, label: cleanName(host.querySelector('span.uppercase')?.textContent) || id, types });
     }
-
-    const workers = [];
-    for (let w = 0; w < Math.max(1, opts.conc); w++) {
-      workers.push(worker(w));
-    }
-    await Promise.all(workers);
-
-    saveDone();
-    updateProgress();
-    running = false;
-    dlog('run summary', { totalDone, errCounter, callCounter, msgsObserved: msgHistory.length });
-    dlog('last 5 store messages observed', msgHistory.slice(-5));
-    unsubscribeFromStoreMessages();
-    if (stopFlag) log(`Stopped at ${totalDone}/${totalGoal}.`);
-    else log(`Done. Marked ${totalDone}/${totalGoal}. Firestore writes may still be in flight; give it 30s before closing the tab.`);
+    return cats;
   }
 
-  // Subscribe to the site's Redux store and log when `state.ui.msg` (the
-  // toast-message slot) changes. _markAsFound dispatches into this on success
-  // ('msg.markAsFound') and on failure (style:'error'). This is the only way
-  // to observe the real per-call outcome, since _markAsFound itself returns
-  // undefined synchronously.
-  function subscribeToStoreMessages() {
-    if (storeUnsub) return;
-    if (!window._store?.subscribe) { dlog('cannot subscribe: no _store.subscribe'); return; }
-    lastSeenMsg = window._store.getState()?.ui?.msg;
-    msgHistory.length = 0;
-    storeUnsub = window._store.subscribe(() => {
-      const msg = window._store.getState()?.ui?.msg;
-      if (msg && msg !== lastSeenMsg) {
-        lastSeenMsg = msg;
-        msgHistory.push(msg);
-        const isError = msg?.style === 'error' ||
-                        (msg?.body && /error|wrong|fail/i.test(String(msg.body)));
-        dlog(isError ? 'STORE ERROR msg' : 'store msg', msg);
+  async function captureLayout(mid) {
+    const cats = readLayoutFromDom();
+    if (!cats.some(c => c.types.length)) {
+      return false;
+    }
+    layouts[mid] = cats;
+    return true;
+  }
+
+  async function switchSiteMap(mid) {
+    if (currentMapMid() === mid) {
+      return true;
+    }
+    const sidebarItem = document.querySelector(`.MapSidebarMenu li:has(img[src$="/icons/map-${mid}.png"])`);
+    if (sidebarItem) {
+      sidebarItem.click();
+    } else {
+      if (!openMapSelect()) {
+        return false;
       }
-    });
-    dlog('subscribed to store');
+      const option = await waitFor(() => document.querySelector(`li[role="option"][data-value="${mid}"]`), 3000);
+      if (!option) {
+        return false;
+      }
+      option.click();
+    }
+    const switched = await waitFor(() => currentMapMid() === mid, 5000);
+    await sleep(800);
+    return !!switched;
   }
 
-  function unsubscribeFromStoreMessages() {
-    if (storeUnsub) { storeUnsub(); storeUnsub = null; dlog('unsubscribed from store'); }
-  }
-
-  // Mark a single id as a smoke-test: full diagnostics, no batching.
-  async function testMarkOne() {
-    dlog('testMarkOne invoked');
-    if (!isReady()) { log('Site not ready.', 'error'); return; }
-    const uid = getUid();
-    dlog('uid for test', uid);
-    if (!uid) { log('Not signed in - test aborted.', 'error'); return; }
-
-    const opts = currentOpts();
-    let pool = markers.slice();
-    if (opts.type && opts.type !== '__all__') pool = pool.filter(m => m.type === opts.type);
-    if (opts.mid && opts.mid !== '__all__')   pool = pool.filter(m => m.mid === Number(opts.mid));
-    if (opts.excludeGroups?.size) pool = pool.filter(m => !opts.excludeGroups.has(groupOf[m.type]));
-    if (!pool.length) { log('No marker matches current filter for test.', 'error'); return; }
-
-    const m = pool[0];
-    log(`Test: marking single id=${m.id} (type=${m.type}, group=${groupOf[m.type] || 'none'})`);
-    subscribeToStoreMessages();
+  async function selectArea(mid) {
+    switching = true;
+    selectedMid = mid;
     try {
-      const ret = window._markAsFound(m.id, m.type);
-      dlog('test call returned', { ret, retType: typeof ret });
-    } catch (e) {
-      log(`Test threw: ${e.message}`, 'error');
-      dlog('test stack', e.stack);
+      if (!(await switchSiteMap(mid)) || !(await captureLayout(mid))) {
+        log(t('layoutFailed', { name: mapName(mid) }), 'error');
+      }
+      await reconcileWithSite();
+    } finally {
+      switching = false;
     }
-    // Wait briefly for Firestore round-trip + store dispatch.
-    log('Waiting 4s for Firestore round-trip...');
-    await sleep(4000);
-    dlog('post-test msg history', msgHistory);
-    if (msgHistory.length === 0) {
-      log('No store messages dispatched. Either Firestore is hanging or the success/error path is suppressed.', 'error');
-    }
-    unsubscribeFromStoreMessages();
+    saveOpts();
+    renderAll();
   }
 
-  // -- mark NOT found (undo) --------------------------------------------------
-  async function runUnmarking(opts) {
-    if (!isReady() || !getUid()) {
-      log('Need to be signed in.', 'error'); return;
+  async function followSiteMap(mid) {
+    switching = true;
+    selectedMid = mid;
+    try {
+      await sleep(800);
+      await captureLayout(mid);
+      await reconcileWithSite();
+    } finally {
+      switching = false;
     }
-    if (typeof window._markAsNotFound !== 'function') {
-      log('_markAsNotFound is not exposed.', 'error'); return;
-    }
-    if (running) { log('Already running.'); return; }
+    saveOpts();
+    renderAll();
+  }
 
-    let pool = markers.slice();
-    if (opts.type && opts.type !== '__all__') {
-      pool = pool.filter(m => m.type === opts.type);
-    }
-    if (opts.mid && opts.mid !== '__all__') {
-      pool = pool.filter(m => m.mid === Number(opts.mid));
-    }
-    // only unmark ids we know we marked
-    pool = pool.filter(m => done.has(m.id));
+  // -- two-way sync with the site's own type toggles and hide-found switch -----
+  function siteTypeSelected() {
+    return window._store?.getState?.()?.marker?.typeSelected ?? null;
+  }
 
-    totalGoal = pool.length;
-    totalDone = 0;
-    if (totalGoal === 0) { log('Nothing locally tracked to unmark.'); return; }
+  function layoutTypeIds() {
+    return (layouts[selectedMid] || []).flatMap(c => c.types.map(x => x.oid)).filter(oid => idsOf(oid).length > 0);
+  }
 
-    log(`Unmarking ${totalGoal} markers.`);
-    running = true; pauseFlag = false; stopFlag = false;
-    updateProgress();
-
-    for (const m of pool) {
-      while (pauseFlag && !stopFlag) await sleep(200);
-      if (stopFlag) break;
-      try {
-        window._markAsNotFound(m.id);
-        done.delete(m.id);
-        totalDone++;
-        if (totalDone % 100 === 0) { saveDone(); updateProgress(); }
-      } catch (e) {
-        log(`Unmark failed id=${m.id}: ${e.message}`, 'error');
+  async function pushToSite(oids) {
+    syncLock++;
+    try {
+      const siteState = siteTypeSelected() || {};
+      let clicks = 0;
+      for (const oid of oids) {
+        if (selected.has(oid) === (siteState[oid] === true)) {
+          continue;
+        }
+        document.querySelector(`button[data-testid="btn-${oid}"]`)?.click();
+        clicks++;
+        if (clicks % 10 === 0) {
+          await sleep(0);
+        }
       }
-      if (opts.delay > 0) await sleep(opts.delay);
+      await sleep(250);
+    } finally {
+      syncLock--;
+      if (syncLock === 0) {
+        lastTypeSelected = siteTypeSelected();
+      }
     }
-    saveDone();
-    updateProgress();
-    running = false;
-    log(`Unmark done: ${totalDone}/${totalGoal}.`);
+  }
+
+  function pullFromSite() {
+    const siteState = siteTypeSelected();
+    if (!siteState || syncLock > 0 || switching) {
+      return;
+    }
+    for (const oid of layoutTypeIds()) {
+      setSelected(oid, siteState[oid] === true);
+    }
+    saveOpts();
+    renderCategories();
+    renderButtons();
+  }
+
+  async function reconcileWithSite() {
+    const siteState = siteTypeSelected();
+    if (!siteState) {
+      return;
+    }
+    const oids = layoutTypeIds();
+    for (const oid of oids) {
+      if (siteState[oid] === true) {
+        selected.add(oid);
+      }
+    }
+    await pushToSite(oids);
+  }
+
+  function startStoreSync() {
+    if (!window._store?.subscribe) {
+      return;
+    }
+    lastTypeSelected = siteTypeSelected();
+    window._store.subscribe(() => {
+      const siteState = siteTypeSelected();
+      if (siteState === lastTypeSelected) {
+        return;
+      }
+      lastTypeSelected = siteState;
+      if (syncLock === 0 && !switching) {
+        clearTimeout(pullTimer);
+        pullTimer = setTimeout(pullFromSite, 150);
+      }
+    });
+  }
+
+  function hideFoundInput() {
+    const inputs = document.querySelectorAll('.d-block > .pt-2 input.MuiSwitch-input');
+    return inputs.length ? inputs[inputs.length - 1] : null;
+  }
+
+  function setHideFoundSwitch(on) {
+    const input = hideFoundInput();
+    if (input && input.checked !== on) {
+      input.click();
+    }
+  }
+
+  async function pollSite() {
+    if (busy || switching) {
+      return;
+    }
+    if (autoHideFound) {
+      setHideFoundSwitch(true);
+    }
+    const mid = currentMapMid();
+    if (mid != null && mid !== selectedMid && mapOptions.length) {
+      await followSiteMap(mid);
+    }
+  }
+
+  function mapName(mid) {
+    return mapOptions.find(o => o.mid === mid)?.name || t('mapFallback', { mid });
+  }
+
+  function typeName(oid) {
+    for (const mid of Object.keys(layouts)) {
+      for (const cat of layouts[mid]) {
+        const t = cat.types.find(x => x.oid === oid);
+        if (t) {
+          return t.name;
+        }
+      }
+    }
+    return oid;
+  }
+
+  // -- selection helpers ------------------------------------------------------
+  function idsOf(oid) {
+    return idsByMidType.get(`${selectedMid}|${oid}`) || [];
+  }
+
+  function poolFor(wantFound) {
+    const ids = [];
+    for (const oid of selected) {
+      for (const id of idsOf(oid)) {
+        if (found.has(id) === wantFound) {
+          ids.push(id);
+        }
+      }
+    }
+    return ids;
+  }
+
+  function invalidMarks() {
+    return [...found].filter(id => {
+      const row = rowById.get(id);
+      return row && !isMarkable(row);
+    });
+  }
+
+  // -- operations -------------------------------------------------------------
+  function saveBackup() {
+    try {
+      localStorage.setItem(STORAGE_BACKUP, JSON.stringify({ uid: session?.uid, time: new Date().toISOString(), ids: [...found] }));
+    } catch (e) {
+      log(t('saveBackupFailed', { msg: e.message }), 'error');
+    }
+  }
+
+  function loadBackup() {
+    try {
+      return JSON.parse(localStorage.getItem(STORAGE_BACKUP) || 'null');
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function setProgress(done, total) {
+    const pct = total > 0 ? Math.round(done / total * 100) : 0;
+    $('am-bar').style.width = `${pct}%`;
+    $('am-bar-lbl').textContent = total > 0 ? `${done} / ${total}  (${pct}%)` : '';
+  }
+
+  async function writeInBatches(op, ids, label, keepBackup = false) {
+    if (busy) {
+      log(t('alreadyRunning'));
+      return;
+    }
+    if (!ids.length) {
+      log(t('nothingToDo'));
+      return;
+    }
+    busy = true;
+    stopFlag = false;
+    let committed = false;
+    renderButtons();
+    try {
+      await refreshFound();
+      if (!keepBackup) {
+        saveBackup();
+      }
+      const batch = Math.max(1, Number($('am-batch').value) || 500);
+      const delay = Math.max(0, Number($('am-delay').value) || 0);
+      log(t('opStart', { op: label, n: ids.length, b: Math.ceil(ids.length / batch) }));
+      let done = 0;
+      setProgress(0, ids.length);
+      for (let i = 0; i < ids.length; i += batch) {
+        if (stopFlag) {
+          log(t('opStopped', { done, total: ids.length }));
+          break;
+        }
+        const chunk = ids.slice(i, i + batch);
+        await commitIds(op, chunk);
+        committed = true;
+        for (const id of chunk) {
+          if (op === 'appendMissingElements') {
+            found.add(id);
+          } else {
+            found.delete(id);
+          }
+        }
+        done += chunk.length;
+        setProgress(done, ids.length);
+        vlog(t('batchCommitted', { done, total: ids.length }));
+        if (i + batch < ids.length && delay > 0) {
+          await sleep(delay);
+        }
+      }
+      if (done === ids.length) {
+        log(t('opDone', { op: label, n: done }));
+      }
+    } catch (e) {
+      log(t('opFailed', { op: label, msg: e.message }), 'error');
+    } finally {
+      busy = false;
+      await refreshFound();
+      if (committed && !(await refreshSiteFoundState())) {
+        log(t('reloadNeeded'), 'error');
+      }
+      renderButtons();
+    }
+  }
+
+  function findFoundLoader() {
+    let webpackRequire;
+    window.webpackChunk_N_E?.push([[Symbol('auto-mark')], {}, r => {
+      webpackRequire = r;
+    }]);
+    if (!webpackRequire?.m) {
+      return null;
+    }
+    const moduleId = Object.keys(webpackRequire.m).find(id => String(webpackRequire.m[id]).includes('firestore.marker_loaded'));
+    if (moduleId === undefined) {
+      return null;
+    }
+    return Object.values(webpackRequire(moduleId)).find(v => typeof v === 'function' && String(v).includes('firestore.marker_loaded')) ?? null;
+  }
+
+  async function refreshSiteFoundState() {
+    try {
+      const loader = findFoundLoader();
+      if (!loader) {
+        return false;
+      }
+      const s = await getSession();
+      // The site caches the loaded user by uid string. Slashes at the ends keep the same Firestore path
+      // but make the string differ from the cached one, which forces a real reload.
+      const variants = [`${s.uid}/`, `/${s.uid}`, `/${s.uid}/`];
+      await loader(variants[reloadCount++ % variants.length]);
+      return true;
+    } catch (e) {
+      log(e.message, 'error');
+      return false;
+    }
+  }
+
+  async function restoreBackup() {
+    const backup = loadBackup();
+    if (!backup) {
+      log(t('noBackup'), 'error');
+      return;
+    }
+    if (!confirm(t('confirmRestore', { time: backup.time, n: backup.ids.length }))) {
+      return;
+    }
+    await refreshFound();
+    const wanted = new Set(backup.ids);
+    const toAdd = backup.ids.filter(id => !found.has(id));
+    const toRemove = [...found].filter(id => !wanted.has(id));
+    log(t('restoring', { add: toAdd.length, remove: toRemove.length }));
+    if (toAdd.length) {
+      await writeInBatches('appendMissingElements', toAdd, t('opRestoreAdd'), true);
+    }
+    if (toRemove.length) {
+      await writeInBatches('removeAllFromArray', toRemove, t('opRestoreRemove'), true);
+    }
+  }
+
+  function fixInvalidMarks() {
+    const invalid = invalidMarks();
+    if (!invalid.length) {
+      log(t('noInvalid'));
+      return;
+    }
+    const perType = {};
+    for (const id of invalid) {
+      const oid = rowById.get(id).type;
+      perType[oid] = (perType[oid] || 0) + 1;
+    }
+    const summary = Object.entries(perType).map(([oid, n]) => `${typeName(oid)}: ${n}`).join('\n');
+    if (!confirm(`${t('confirmFix', { n: invalid.length })}\n\n${summary}`)) {
+      return;
+    }
+    writeInBatches('removeAllFromArray', invalid, t('opFix'));
   }
 
   // -- UI ---------------------------------------------------------------------
+  const HIDE_CSS = `
+    [id^="pc-br-300x250-gim-"], [id^="pc-br-300x250-gim-"] iframe, avp-player-ui,
+    .MapRightbar_Main > div:has(> [id^="pc-br2-nc-gim-"]), #ncmp__tool{display:none !important}
+  `;
+
+  const CSS = `
+    #am-panel{position:fixed;bottom:100px;right:10px;z-index:2147483647;background:#1e1e2e;color:#cdd6f4;
+      font:12px monospace;width:360px;border-radius:8px;box-shadow:0 4px 20px rgba(0,0,0,.7);
+      border:1px solid #45475a;display:flex;flex-direction:column;max-height:calc(100vh - 120px)}
+    #am-panel button{border:none;border-radius:5px;padding:6px;cursor:pointer;font-weight:bold;color:#1e1e2e}
+    #am-panel button:disabled{opacity:.45;cursor:default}
+    #am-header{background:#313244;padding:8px 12px;cursor:move;display:flex;justify-content:space-between;
+      align-items:center;border-radius:8px 8px 0 0}
+    #am-body{padding:10px;overflow-y:auto}
+    #am-status{background:#181825;border-radius:5px;padding:7px;margin-bottom:8px;font-size:11px;color:#a6adc8;line-height:1.5}
+    #am-panel select,#am-panel input[type=number]{width:100%;background:#313244;border:1px solid #45475a;color:#cdd6f4;
+      border-radius:4px;padding:3px;box-sizing:border-box}
+    #am-cats{background:#181825;border-radius:4px;padding:4px 6px;margin:8px 0;max-height:300px;overflow-y:auto}
+    #am-cats .am-cat-head{display:flex;align-items:center;justify-content:space-between;padding:3px 0;color:#f9e2af;font-weight:bold}
+    #am-cats .am-cat-head label{flex:1}
+    #am-cats .am-cat-head button{width:22px;padding:0;background:#313244;color:#cdd6f4}
+    #am-cats [hidden]{display:none}
+    #am-cats label{display:flex;align-items:center;gap:6px;line-height:1.7;cursor:pointer}
+    #am-cats label img{width:18px;height:18px}
+    #am-cats .am-name{flex:1}
+    #am-cats .am-count{color:#6c7086}
+    .am-row{display:flex;gap:6px;margin-bottom:6px}
+    .am-err{color:#f38ba8}
+    #am-log{background:#181825;border-radius:4px;height:110px;overflow-y:auto;padding:5px 7px;font-size:10px;
+      color:#bac2de;line-height:1.5}
+  `;
+
   function buildUI() {
-    if (document.getElementById('am-panel')) return;
+    if ($('am-panel')) {
+      return;
+    }
+    const style = document.createElement('style');
+    style.textContent = CSS + HIDE_CSS;
+    document.head.appendChild(style);
 
     const panel = document.createElement('div');
     panel.id = 'am-panel';
-    Object.assign(panel.style, {
-      position:     'fixed',
-      bottom:       '100px',
-      right:        '10px',
-      zIndex:       '2147483647',
-      background:   '#1e1e2e',
-      color:        '#cdd6f4',
-      fontFamily:   'monospace',
-      fontSize:     '12px',
-      width:        '340px',
-      borderRadius: '8px',
-      boxShadow:    '0 4px 20px rgba(0,0,0,0.7)',
-      overflow:     'hidden',
-      border:       '1px solid #45475a',
-    });
-
     panel.innerHTML = `
-      <div id="am-header"
-        style="background:#313244;padding:8px 12px;cursor:move;
-               display:flex;justify-content:space-between;align-items:center;">
-        <span style="font-weight:bold;color:#cba6f7">Auto-Mark v4</span>
+      <div id="am-header">
+        <span style="font-weight:bold;color:#cba6f7">Auto-Mark v${VERSION}</span>
         <span>
           <span id="am-min" style="cursor:pointer;font-size:16px;margin-right:6px">v</span>
           <span id="am-close" style="cursor:pointer;font-size:14px;color:#f38ba8">x</span>
         </span>
       </div>
-      <div id="am-body" style="padding:10px">
+      <div id="am-body">
+        <div id="am-status" data-i18n="loading"></div>
 
-        <div id="am-status"
-             style="background:#181825;border-radius:5px;padding:7px;margin-bottom:8px;
-                    font-size:11px;color:#a6adc8;line-height:1.5">
-          Loading...
+        <button id="am-incomplete" style="width:100%;background:#94e2d5;margin-bottom:8px" data-i18n="selectIncomplete"></button>
+
+        <label style="color:#a6adc8" data-i18n="area"></label>
+        <select id="am-area"></select>
+
+        <div id="am-cats"></div>
+
+        <div class="am-row">
+          <div style="flex:1"><label style="color:#a6adc8" data-i18n="batchSize"></label>
+            <input id="am-batch" type="number" min="1" max="2000" value="500"/></div>
+          <div style="flex:1"><label style="color:#a6adc8" data-i18n="delayMs"></label>
+            <input id="am-delay" type="number" min="0" max="10000" value="1500"/></div>
         </div>
 
-        <div style="display:flex;gap:5px;margin-bottom:8px">
-          <button id="am-fetch"
-            style="flex:1;background:#89dceb;color:#1e1e2e;border:none;border-radius:5px;
-                   padding:5px;cursor:pointer;font-weight:bold;font-size:11px">
-            Reload Markers
-          </button>
-          <button id="am-clear-done"
-            style="flex:1;background:#f9e2af;color:#1e1e2e;border:none;border-radius:5px;
-                   padding:5px;cursor:pointer;font-weight:bold;font-size:11px">
-            Reset Progress
-          </button>
+        <label style="display:flex;align-items:center;gap:6px;color:#a6adc8;margin-bottom:6px">
+          <input id="am-autohide" type="checkbox"/><span data-i18n="autoHideFound"></span></label>
+
+        <div class="am-row">
+          <button id="am-mark" style="flex:2;background:#a6e3a1"></button>
+          <button id="am-unmark" style="flex:2;background:#cba6f7"></button>
+          <button id="am-stop" style="flex:1;background:#f38ba8" data-i18n="stop"></button>
         </div>
-
-        <label style="font-size:11px;color:#a6adc8">Category:</label>
-        <select id="am-type" style="width:100%;background:#313244;border:1px solid #45475a;
-                color:#cdd6f4;border-radius:4px;padding:3px;margin:2px 0 6px"></select>
-
-        <label style="font-size:11px;color:#a6adc8">Map (mid):</label>
-        <select id="am-mid" style="width:100%;background:#313244;border:1px solid #45475a;
-                color:#cdd6f4;border-radius:4px;padding:3px;margin:2px 0 6px"></select>
-
-        <div style="display:flex;gap:6px;margin-bottom:6px">
-          <div style="flex:1">
-            <label style="font-size:11px;color:#a6adc8">Delay ms</label>
-            <input id="am-delay" type="number" min="0" max="5000" value="80"
-              style="width:100%;background:#313244;border:1px solid #45475a;color:#cdd6f4;
-                     border-radius:4px;padding:2px 6px;box-sizing:border-box"/>
-          </div>
-          <div style="flex:1">
-            <label style="font-size:11px;color:#a6adc8">Concurrency</label>
-            <input id="am-conc" type="number" min="1" max="20" value="3"
-              style="width:100%;background:#313244;border:1px solid #45475a;color:#cdd6f4;
-                     border-radius:4px;padding:2px 6px;box-sizing:border-box"/>
-          </div>
+        <div class="am-row">
+          <button id="am-fix" style="flex:1;background:#f9e2af"></button>
+          <button id="am-restore" style="flex:1;background:#fab387" data-i18n="restoreBackup"></button>
         </div>
-
-        <div style="font-size:11px;color:#a6adc8;margin-bottom:4px">
-          Exclude groups (respawning stuff is on by default):
+        <div class="am-row">
+          <button id="am-refresh" style="flex:1;background:#89dceb" data-i18n="refresh"></button>
+          <button id="am-reload" style="flex:1;background:#74c7ec" data-i18n="reloadPage"></button>
+          <label style="display:flex;align-items:center;gap:4px;color:#a6adc8">
+            <input id="am-verbose" type="checkbox"/><span data-i18n="verbose"></span></label>
         </div>
-        <div id="am-groups"
-          style="background:#181825;border-radius:4px;padding:5px 7px;margin-bottom:8px;
-                 max-height:120px;overflow-y:auto;font-size:11px;color:#bac2de"></div>
-
-        <label style="font-size:11px;color:#a6adc8;display:flex;align-items:center;gap:6px;margin-bottom:8px">
-          <input id="am-skip-done" type="checkbox" checked/>
-          Skip ids already marked in this session
-        </label>
-
-        <div style="display:flex;gap:6px;margin-bottom:6px">
-          <button id="am-start"
-            style="flex:2;background:#a6e3a1;color:#1e1e2e;border:none;border-radius:5px;
-                   padding:6px;cursor:pointer;font-weight:bold">
-            Start
-          </button>
-          <button id="am-pause"
-            style="flex:1;background:#f9e2af;color:#1e1e2e;border:none;border-radius:5px;
-                   padding:6px;cursor:pointer;font-weight:bold">
-            Pause
-          </button>
-          <button id="am-stop"
-            style="flex:1;background:#f38ba8;color:#1e1e2e;border:none;border-radius:5px;
-                   padding:6px;cursor:pointer;font-weight:bold">
-            Stop
-          </button>
-        </div>
-
-        <div style="display:flex;gap:6px;margin-bottom:8px;align-items:center">
-          <button id="am-test"
-            style="flex:1;background:#74c7ec;color:#1e1e2e;border:none;border-radius:5px;
-                   padding:5px;cursor:pointer;font-weight:bold;font-size:11px">
-            Test Mark 1 (verbose)
-          </button>
-          <label style="font-size:11px;color:#a6adc8;display:flex;align-items:center;gap:4px">
-            <input id="am-debug" type="checkbox" checked/>Verbose
-          </label>
-          <button id="am-dump"
-            style="background:#6c7086;color:#cdd6f4;border:none;border-radius:5px;
-                   padding:5px 8px;cursor:pointer;font-size:11px" title="Dump diagnostics to console">
-            Dump
-          </button>
-        </div>
-
-        <button id="am-unmark"
-          style="width:100%;background:#cba6f7;color:#1e1e2e;border:none;border-radius:5px;
-                 padding:5px;cursor:pointer;font-weight:bold;font-size:11px;margin-bottom:8px">
-          Undo (Mark Not-Found, current filter)
-        </button>
 
         <div style="background:#313244;border-radius:4px;height:8px;margin-bottom:3px">
-          <div id="am-bar"
-            style="height:8px;width:0%;background:#cba6f7;border-radius:4px;transition:width .15s">
-          </div>
+          <div id="am-bar" style="height:8px;width:0%;background:#cba6f7;border-radius:4px;transition:width .15s"></div>
         </div>
-        <div id="am-bar-lbl"
-          style="font-size:10px;color:#6c7086;text-align:right;margin-bottom:5px">
-        </div>
-
-        <div id="am-log"
-          style="background:#181825;border-radius:4px;height:130px;overflow-y:auto;
-                 padding:5px 7px;font-size:10px;color:#bac2de;line-height:1.5"></div>
+        <div id="am-bar-lbl" style="font-size:10px;color:#6c7086;text-align:right;margin-bottom:5px"></div>
+        <div id="am-log"></div>
       </div>`;
-
     document.body.appendChild(panel);
-    makeDraggable(panel, panel.querySelector('#am-header'));
+    makeDraggable(panel, $('am-header'));
 
-    // controls
     let mini = false;
-    panel.querySelector('#am-min').onclick = () => {
+    $('am-min').onclick = () => {
       mini = !mini;
-      panel.querySelector('#am-body').style.display = mini ? 'none' : 'block';
-      panel.querySelector('#am-min').textContent = mini ? '>' : 'v';
+      $('am-body').style.display = mini ? 'none' : 'block';
+      $('am-min').textContent = mini ? '>' : 'v';
     };
-    panel.querySelector('#am-close').onclick = () => panel.remove();
+    $('am-close').onclick = () => panel.remove();
 
-    panel.querySelector('#am-fetch').onclick = async () => {
-      try {
-        await Promise.all([loadMarkers(true), loadCategoryNames(true)]);
-        refreshDropdowns();
-        updateStatus();
+    $('am-area').onchange = e => selectArea(Number(e.target.value));
+    $('am-cats').onchange = onCategoryChange;
+    $('am-cats').onclick = e => {
+      const catId = e.target.dataset.toggle;
+      if (!catId) {
+        return;
       }
-      catch (e) { log(`Fetch failed: ${e.message}`, 'error'); }
+      if (collapsedCats.has(catId)) {
+        collapsedCats.delete(catId);
+      } else {
+        collapsedCats.add(catId);
+      }
+      saveOpts();
+      renderCategories();
     };
-
-    panel.querySelector('#am-clear-done').onclick = () => {
-      done = new Set();
-      saveDone();
-      updateStatus();
-      log('Local progress reset.');
+    $('am-mark').onclick = () => writeInBatches('appendMissingElements', poolFor(false), t('opMark'));
+    $('am-unmark').onclick = () => {
+      const ids = poolFor(true);
+      if (ids.length && confirm(t('confirmUnmark', { n: ids.length }))) {
+        writeInBatches('removeAllFromArray', ids, t('opUnmark'));
+      }
     };
-
-    panel.querySelector('#am-start').onclick = () => {
-      const opts = currentOpts();
-      saveOpts(opts);
-      runMarking(opts);
+    $('am-incomplete').onclick = () => {
+      const oids = layoutTypeIds();
+      for (const oid of oids) {
+        setSelected(oid, idsOf(oid).some(id => !found.has(id)));
+      }
+      saveOpts();
+      renderCategories();
+      renderButtons();
+      pushToSite(oids);
     };
-
-    panel.querySelector('#am-pause').onclick = () => {
-      pauseFlag = !pauseFlag;
-      panel.querySelector('#am-pause').textContent = pauseFlag ? 'Resume' : 'Pause';
-      log(pauseFlag ? 'Paused.' : 'Resumed.');
-    };
-
-    panel.querySelector('#am-stop').onclick = () => {
+    $('am-stop').onclick = () => {
       stopFlag = true;
-      log('Stop requested.');
+      log(t('stopRequested'));
     };
-
-    panel.querySelector('#am-unmark').onclick = () => {
-      if (!confirm('Mark all currently-filtered markers as NOT found?')) return;
-      const opts = currentOpts();
-      runUnmarking(opts);
+    $('am-fix').onclick = fixInvalidMarks;
+    $('am-restore').onclick = restoreBackup;
+    $('am-refresh').onclick = async () => {
+      await refreshFound();
+      log(t('refreshed'));
     };
-
-    panel.querySelector('#am-test').onclick = () => testMarkOne();
-
-    panel.querySelector('#am-debug').onchange = (e) => {
-      DEBUG = e.target.checked;
-      log(`Verbose logging ${DEBUG ? 'ON' : 'OFF'}.`);
+    $('am-reload').onclick = () => location.reload();
+    $('am-verbose').onchange = e => {
+      verbose = e.target.checked;
     };
+    $('am-autohide').onchange = e => {
+      autoHideFound = e.target.checked;
+      setHideFoundSwitch(autoHideFound);
+      saveOpts();
+    };
+    document.addEventListener('change', e => {
+      if (e.target === hideFoundInput() && e.target.checked !== autoHideFound) {
+        autoHideFound = e.target.checked;
+        $('am-autohide').checked = autoHideFound;
+        saveOpts();
+      }
+    }, true);
+    $('am-batch').onchange = saveOpts;
+    $('am-delay').onchange = saveOpts;
 
-    panel.querySelector('#am-dump').onclick = () => dumpDiagnostics();
-
-    // restore previous options
     const saved = loadOpts();
-    if (saved.delay != null) panel.querySelector('#am-delay').value = saved.delay;
-    if (saved.conc  != null) panel.querySelector('#am-conc').value  = saved.conc;
-    if (saved.skipDone === false) panel.querySelector('#am-skip-done').checked = false;
+    if (saved.batch) {
+      $('am-batch').value = saved.batch;
+    }
+    if (saved.delay != null) {
+      $('am-delay').value = saved.delay;
+    }
+    selected = new Set(saved.selected || []);
+    collapsedCats = new Set(saved.collapsed || []);
+    autoHideFound = saved.autoHideFound === true;
+    $('am-autohide').checked = autoHideFound;
+    selectedMid = saved.mid ?? null;
   }
 
-  function currentOpts() {
-    const root = document.getElementById('am-panel');
-    const excludeGroups = new Set();
-    root.querySelectorAll('input[data-group]').forEach(cb => {
-      if (cb.checked) excludeGroups.add(cb.dataset.group);
-    });
-    return {
-      type:     root.querySelector('#am-type').value,
-      mid:      root.querySelector('#am-mid').value,
-      delay:    Math.max(0, parseInt(root.querySelector('#am-delay').value, 10) || 0),
-      conc:     Math.max(1, parseInt(root.querySelector('#am-conc').value,  10) || 1),
-      skipDone: root.querySelector('#am-skip-done').checked,
-      excludeGroups,
-    };
+  function onCategoryChange(e) {
+    const target = e.target;
+    if (target.dataset.cat) {
+      const oids = [];
+      for (const cb of $('am-cats').querySelectorAll(`input[data-in-cat="${target.dataset.cat}"]`)) {
+        cb.checked = target.checked;
+        setSelected(cb.dataset.type, target.checked);
+        oids.push(cb.dataset.type);
+      }
+      pushToSite(oids);
+    } else if (target.dataset.type) {
+      setSelected(target.dataset.type, target.checked);
+      syncCategoryBox(target.dataset.inCat);
+      pushToSite([target.dataset.type]);
+    }
+    saveOpts();
+    renderButtons();
   }
 
-  function refreshDropdowns() {
-    const tSel = document.getElementById('am-type');
-    const mSel = document.getElementById('am-mid');
-    if (!tSel || !mSel) return;
-
-    const prevT = tSel.value;
-    const prevM = mSel.value;
-
-    tSel.innerHTML = `<option value="__all__">All categories (${markers.length})</option>`;
-    // Sort alphabetically by name if we have names, else by count.
-    const typesSorted = Object.entries(typeIndex).sort((a, b) => {
-      const na = catNames[a[0]];
-      const nb = catNames[b[0]];
-      if (na && nb) return na.localeCompare(nb);
-      if (na) return -1;
-      if (nb) return  1;
-      return b[1] - a[1];
-    });
-    for (const [t, c] of typesSorted) {
-      const o = document.createElement('option');
-      o.value = t;
-      const name = catNames[t];
-      o.textContent = name ? `${name}  (${c})  [${t}]` : `${t}  (${c})`;
-      tSel.appendChild(o);
+  function setSelected(oid, on) {
+    if (on) {
+      selected.add(oid);
+    } else {
+      selected.delete(oid);
     }
-    tSel.value = prevT && tSel.querySelector(`option[value="${prevT}"]`) ? prevT : '__all__';
-
-    mSel.innerHTML = `<option value="__all__">All maps</option>`;
-    const midsSorted = Object.entries(midIndex).sort((a, b) => Number(a[0]) - Number(b[0]));
-    for (const [mid, c] of midsSorted) {
-      const o = document.createElement('option');
-      o.value = mid;
-      const name = midNames[mid];
-      o.textContent = name ? `${name}  (${c})  [mid ${mid}]` : `mid ${mid}  (${c})`;
-      mSel.appendChild(o);
-    }
-    mSel.value = prevM && mSel.querySelector(`option[value="${prevM}"]`) ? prevM : '__all__';
-
-    refreshGroupChecklist();
   }
 
-  function refreshGroupChecklist() {
-    const host = document.getElementById('am-groups');
-    if (!host) return;
-
-    // Count markers per group from the live data + indexes.
-    const countByGroup = {};
-    let uncategorized = 0;
-    for (const m of markers) {
-      const g = groupOf[m.type];
-      if (g) countByGroup[g] = (countByGroup[g] || 0) + 1;
-      else uncategorized++;
+  function syncCategoryBox(catId) {
+    const box = $('am-cats').querySelector(`input[data-cat="${catId}"]`);
+    const items = [...$('am-cats').querySelectorAll(`input[data-in-cat="${catId}"]`)];
+    if (!box || !items.length) {
+      return;
     }
+    const checked = items.filter(i => i.checked).length;
+    box.checked = checked === items.length;
+    box.indeterminate = checked > 0 && checked < items.length;
+  }
 
-    const presentGroups = Object.keys(GROUP_LABELS).filter(g => countByGroup[g]);
+  function renderAreas() {
+    const sel = $('am-area');
+    if (!sel) {
+      return;
+    }
+    sel.innerHTML = '';
+    for (const o of mapOptions) {
+      const opt = document.createElement('option');
+      opt.value = o.mid;
+      opt.textContent = o.name;
+      sel.appendChild(opt);
+    }
+    if (selectedMid != null) {
+      sel.value = String(selectedMid);
+    }
+  }
 
-    // Preserve previously checked state if we're rebuilding.
-    const prev = {};
-    host.querySelectorAll('input[data-group]').forEach(cb => { prev[cb.dataset.group] = cb.checked; });
-
+  function renderCategories() {
+    const host = $('am-cats');
+    if (!host) {
+      return;
+    }
+    const scrollTop = host.scrollTop;
     host.innerHTML = '';
-    for (const g of presentGroups) {
-      const wrap = document.createElement('label');
-      wrap.style.cssText = 'display:flex;align-items:center;gap:6px;line-height:1.7';
-      const cb = document.createElement('input');
-      cb.type = 'checkbox';
-      cb.dataset.group = g;
-      // restore prior state if present, else default
-      cb.checked = (g in prev) ? prev[g] : DEFAULT_EXCLUDE_GROUPS.includes(g);
-      const label = document.createElement('span');
-      label.textContent = `${GROUP_LABELS[g]}  (${countByGroup[g]})`;
-      wrap.appendChild(cb);
-      wrap.appendChild(label);
-      host.appendChild(wrap);
+    const layout = layouts[selectedMid];
+    if (!layout) {
+      host.textContent = t('openMarkersTab');
+      return;
     }
-    if (uncategorized > 0) {
-      const note = document.createElement('div');
-      note.style.cssText = 'color:#6c7086;margin-top:4px;font-style:italic';
-      note.textContent = `${uncategorized} markers have no known group (kept regardless).`;
-      host.appendChild(note);
+    for (const cat of layout) {
+      const types = cat.types.filter(t => idsOf(t.oid).length > 0);
+      if (!types.length) {
+        continue;
+      }
+      const section = document.createElement('div');
+      const collapsed = collapsedCats.has(cat.id);
+      const head = document.createElement('div');
+      head.className = 'am-cat-head';
+      const headLabel = document.createElement('label');
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      box.dataset.cat = cat.id;
+      const title = document.createElement('span');
+      title.textContent = cat.label;
+      headLabel.append(box, title);
+      const toggle = document.createElement('button');
+      toggle.dataset.toggle = cat.id;
+      toggle.textContent = collapsed ? '+' : '-';
+      head.append(headLabel, toggle);
+      section.appendChild(head);
+      const body = document.createElement('div');
+      body.hidden = collapsed;
+      section.appendChild(body);
+      for (const t of types) {
+        const ids = idsOf(t.oid);
+        const foundCount = ids.filter(id => found.has(id)).length;
+        const label = document.createElement('label');
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.dataset.type = t.oid;
+        cb.dataset.inCat = cat.id;
+        cb.checked = selected.has(t.oid);
+        const img = document.createElement('img');
+        img.src = t.icon;
+        const name = document.createElement('span');
+        name.className = 'am-name';
+        name.textContent = t.name;
+        const count = document.createElement('span');
+        count.className = 'am-count';
+        count.textContent = `${foundCount}/${ids.length}`;
+        label.append(cb, img, name, count);
+        body.appendChild(label);
+      }
+      host.appendChild(section);
+      syncCategoryBox(cat.id);
     }
+    host.scrollTop = scrollTop;
   }
 
-  function updateStatus() {
-    const el = document.getElementById('am-status');
-    if (!el) return;
-    const ready = isReady();
-    const uid = getUid();
+  function renderStatus() {
+    const el = $('am-status');
+    if (!el) {
+      return;
+    }
+    const markable = rows.filter(isMarkable).length;
+    const invalid = invalidMarks().length;
     el.innerHTML =
-      `<div><b style="color:#f9e2af">Markers loaded:</b> ${markers.length}</div>` +
-      `<div><b style="color:#f9e2af">Locally tracked:</b> ${done.size}</div>` +
-      `<div><b style="color:#f9e2af">App ready:</b> ${ready ? 'yes' : 'no'}</div>` +
-      `<div><b style="color:#f9e2af">Signed in:</b> ${uid ? 'yes (' + String(uid).slice(0, 6) + '...)' : '<span style="color:#f38ba8">NO -- sign in first</span>'}</div>`;
+      `<div><b style="color:#f9e2af">${t('signedIn')}</b> ${signedIn ? t('yes') : `<span class="am-err">${t('signInFirst')}</span>`}</div>` +
+      `<div><b style="color:#f9e2af">${t('markable')}</b> ${t('markableOf', { n: markable, total: rows.length })}</div>` +
+      `<div><b style="color:#f9e2af">${t('foundInAccount')}</b> ${signedIn ? found.size : '-'}</div>` +
+      `<div><b style="color:#f9e2af">${t('invalidMarks')}</b> ${signedIn ? invalid : '-'}</div>`;
   }
 
-  function updateProgress() {
-    const bar = document.getElementById('am-bar');
-    const lbl = document.getElementById('am-bar-lbl');
-    if (!bar || !lbl) return;
-    const pct = totalGoal > 0 ? Math.round(totalDone / totalGoal * 100) : 0;
-    bar.style.width = `${pct}%`;
-    lbl.textContent = totalGoal > 0 ? `${totalDone} / ${totalGoal}  (${pct}%)` : '';
+  function renderButtons() {
+    const ready = signedIn && !busy && selectedMid != null;
+    const pending = poolFor(false).length;
+    const done = poolFor(true).length;
+    $('am-mark').disabled = !ready || pending === 0;
+    $('am-mark').textContent = t('markSelected', { n: pending });
+    $('am-unmark').disabled = !ready || done === 0;
+    $('am-unmark').textContent = t('unmarkSelected', { n: done });
+    $('am-stop').disabled = !busy;
+    $('am-incomplete').disabled = !signedIn || busy || selectedMid == null;
+    $('am-fix').disabled = !signedIn || busy || invalidMarks().length === 0;
+    $('am-fix').textContent = t('fixInvalid', { n: signedIn ? invalidMarks().length : 0 });
+    $('am-restore').disabled = !signedIn || busy || !loadBackup();
+  }
+
+  function applyStaticTexts() {
+    for (const el of document.querySelectorAll('#am-panel [data-i18n]')) {
+      el.textContent = t(el.dataset.i18n);
+    }
+  }
+
+  function renderAll() {
+    applyStaticTexts();
+    renderStatus();
+    renderAreas();
+    renderCategories();
+    renderButtons();
   }
 
   function makeDraggable(el, handle) {
-    let ox, oy, dragging = false;
     handle.addEventListener('mousedown', e => {
-      if (e.target.id === 'am-min' || e.target.id === 'am-close') return;
+      if (e.target.id === 'am-min' || e.target.id === 'am-close') {
+        return;
+      }
       e.preventDefault();
-      dragging = true;
-      ox = e.clientX - el.offsetLeft;
-      oy = e.clientY - el.offsetTop;
+      const ox = e.clientX - el.offsetLeft;
+      const oy = e.clientY - el.offsetTop;
       const move = e2 => {
-        if (!dragging) return;
-        el.style.left   = (e2.clientX - ox) + 'px';
-        el.style.top    = (e2.clientY - oy) + 'px';
-        el.style.right  = 'auto';
+        el.style.left = `${e2.clientX - ox}px`;
+        el.style.top = `${e2.clientY - oy}px`;
+        el.style.right = 'auto';
         el.style.bottom = 'auto';
       };
       const up = () => {
-        dragging = false;
         document.removeEventListener('mousemove', move);
         document.removeEventListener('mouseup', up);
       };
@@ -954,72 +1610,54 @@
     });
   }
 
-  // -- diagnostics ------------------------------------------------------------
-  function dumpDiagnostics() {
-    const state = window._store?.getState?.();
-    const dump = {
-      version:           '4.3',
-      timestamp:         new Date().toISOString(),
-      url:               location.href,
-      readyState:        document.readyState,
-      hasMarkAsFound:    typeof window._markAsFound,
-      hasMarkAsNotFound: typeof window._markAsNotFound,
-      hasStore:          !!window._store,
-      uid:               getUid(),
-      userStateKeys:     state?.user ? Object.keys(state.user) : null,
-      uiMsg:             state?.ui?.msg ?? null,
-      foundStatusByType: state?.user?.foundStatusByType
-                         ? Object.keys(state.user.foundStatusByType).length + ' entries'
-                         : null,
-      markersLoaded:     markers.length,
-      typeCount:         Object.keys(typeIndex).length,
-      midCount:          Object.keys(midIndex).length,
-      catNamesLoaded:    Object.keys(catNames).length,
-      midNamesLoaded:    Object.keys(midNames).length,
-      groupOfLoaded:     Object.keys(groupOf).length,
-      doneLocalCount:    done.size,
-      running, pauseFlag, stopFlag,
-      totalDone, totalGoal,
-      lastMsgs:          msgHistory.slice(-5),
-      sampleMarkers:     markers.slice(0, 3),
-      browser:           navigator.userAgent.slice(0, 80),
-    };
-    console.log('[AutoMark DIAGNOSTICS]', dump);
-    log('Diagnostics dumped to browser console (press F12 -> Console).');
-    return dump;
+  async function onLanguageChange() {
+    const detected = detectLang();
+    if (detected === lang || busy) {
+      return;
+    }
+    lang = detected;
+    await sleep(1000);
+    mapOptions = await readMapOptions();
+    await captureLayout(currentMapMid());
+    renderAll();
   }
 
   // -- boot -------------------------------------------------------------------
   async function init() {
-    console.log('[AutoMark] init starting, version 4.3');
-    loadDone();
-    dlog('localStorage progress loaded', { doneCount: done.size });
-    await new Promise(r => {
-      if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', r, { once: true });
-      } else { r(); }
-    });
-    dlog('DOM ready', { readyState: document.readyState });
+    console.log(`[AutoMark] init, version ${VERSION}`);
+    lang = detectLang();
     buildUI();
-    dlog('UI built');
-    updateStatus();
     try {
-      await Promise.all([loadMarkers(false), loadCategoryNames(false)]);
-      refreshDropdowns();
-      dlog('initial load complete');
+      await loadMarkers();
     } catch (e) {
-      log(`Initial fetch failed: ${e.message}`, 'error');
-      dlog('initial load exception', e.stack);
+      log(t('loadFailed', { msg: e.message }), 'error');
+      return;
     }
-    const ok = await waitReady(60000);
-    if (!ok) {
-      log('Site bundle did not expose _markAsFound within 60s. Reload the page.', 'error');
-      dlog('not ready', { hasMarkAsFound: typeof window._markAsFound, hasStore: !!window._store });
+    const panelReady = await waitFor(() => $('marker-cat-featured') && mapSelectRoot(), 60000);
+    if (!panelReady) {
+      log(t('panelMissing'), 'error');
     } else {
-      dlog('site ready', { hasMarkAsFound: typeof window._markAsFound, hasStore: !!window._store, uid: getUid() });
+      mapOptions = await readMapOptions();
+      const mid = currentMapMid();
+      await captureLayout(mid);
+      if (selectedMid == null || !mapOptions.some(o => o.mid === selectedMid)) {
+        selectedMid = mid;
+        await reconcileWithSite();
+      } else if (selectedMid !== mid) {
+        await selectArea(selectedMid);
+      } else {
+        await reconcileWithSite();
+      }
+      startStoreSync();
     }
-    updateStatus();
-    setInterval(updateStatus, 3000);
+    await refreshFound();
+    setInterval(async () => {
+      if (!signedIn && !busy) {
+        await refreshFound();
+      }
+    }, 5000);
+    setInterval(onLanguageChange, 2000);
+    setInterval(pollSite, 1000);
   }
 
   init();
