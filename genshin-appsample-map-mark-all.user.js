@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Genshin Appsample Map - Mark All Found
 // @namespace    https://github.com/Deses/userscripts
-// @version      5.4
+// @version      6.0
 // @description  Bulk-mark markers as Found in batched Firestore writes. Pick the categories you want to process, per map area. Only markers the site itself lets you mark are offered.
 // @author       Deses
 // @match        https://genshin-impact-map.appsample.com/*
@@ -16,7 +16,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '5.4';
+  const VERSION = '6.0';
 
   const MARKER_URL    = 'https://game-data.lemonapi.com/gim/markers_all.v5.json';
   const FIRESTORE_API = 'https://firestore.googleapis.com/v1/';
@@ -589,8 +589,7 @@
   let lang = 'en';
 
   function detectLang() {
-    const control = document.getElementById('select-lang')?.closest('.MuiFormControl-root');
-    const code = control?.querySelector('input.MuiSelect-nativeInput')?.value || document.documentElement.lang;
+    const code = app?.data?.lang || document.documentElement.lang;
     const base = String(code || '').toLowerCase().split('-')[0];
     return I18N[base] ? base : 'en';
   }
@@ -604,17 +603,16 @@
   let rowById     = new Map();
   let idsByMidType = new Map();
   let found       = new Set();
-  let layouts     = {};
+  let app         = null;
+  let layout      = null;
   let mapOptions  = [];
   let selectedMid = null;
   let selected    = new Set();
   let collapsedCats = new Set();
   let autoHideFound = false;
   let syncLock    = 0;
-  let switching   = false;
   let lastTypeSelected = null;
   let pullTimer   = null;
-  let reloadCount = 0;
   let session     = null;
   let signedIn    = false;
   let busy        = false;
@@ -675,7 +673,6 @@
 
   function saveOpts() {
     const opts = {
-      mid:      selectedMid,
       selected: [...selected],
       collapsed: [...collapsedCats],
       autoHideFound,
@@ -831,241 +828,149 @@
     log(t('loadedMarkers', { n: rows.length }));
   }
 
-  // -- reading names, order and maps from the site's own panel -----------------
-  function mapSelectRoot() {
-    return document.querySelector('.MapSelectorIcon')?.closest('.MuiInputBase-root');
+  // -- the site's own app object ---------------------------------------------
+  // The site keeps its state in one app object shared through React context; any marker button reaches it.
+  function findApp() {
+    const button = document.querySelector('button.marker-btn-lg, button.marker-btn-sm');
+    const fiberKey = button && Object.keys(button).find(k => k.startsWith('__reactFiber$'));
+    for (let fiber = fiberKey ? button[fiberKey] : null; fiber; fiber = fiber.return) {
+      const value = fiber.memoizedProps?.value;
+      if (value?.store?.getState && value.setTypes) {
+        return value;
+      }
+    }
+    return null;
+  }
+
+  function siteState() {
+    return app.store.getState();
+  }
+
+  // -- reading names, order and maps from the site ----------------------------
+  function readMapOptions() {
+    const names = app.data.messages.maps || {};
+    return app.data.config.maps.map(m => ({ mid: m.id, key: m.key, name: names[m.key] || t('mapFallback', { mid: m.id }) }));
   }
 
   function currentMapMid() {
-    const value = mapSelectRoot()?.querySelector('input.MuiSelect-nativeInput')?.value;
-    return value ? Number(value) : null;
-  }
-
-  function openMapSelect() {
-    const trigger = mapSelectRoot()?.querySelector('[role="combobox"], [role="button"], .MuiSelect-select');
-    if (!trigger) {
-      return false;
-    }
-    trigger.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
-    return true;
-  }
-
-  async function readMapOptions() {
-    if (!openMapSelect()) {
-      return [];
-    }
-    const first = await waitFor(() => document.querySelector('li[role="option"][data-value]'), 3000);
-    if (!first) {
-      return [];
-    }
-    const options = [...document.querySelectorAll('li[role="option"][data-value]')].map(li => ({
-      mid:  Number(li.dataset.value),
-      name: li.textContent.trim(),
-    }));
-    const current = document.querySelector(`li[role="option"][data-value="${currentMapMid()}"]`);
-    (current || first).click();
-    await waitFor(() => !document.querySelector('li[role="option"][data-value]'), 3000);
-    return options;
+    return app.currentMap()?.id ?? null;
   }
 
   function cleanName(text) {
     return String(text || '').replace(/ /g, ' ').trim();
   }
 
+  function typeName(oid) {
+    return cleanName(app?.data.messages.markers?.[oid]) || oid;
+  }
+
   function readLayoutFromDom() {
     const cats = [];
     for (const id of CATEGORY_IDS) {
-      const host = $(`marker-cat-${id}`);
-      if (!host) {
+      const heading = $(`cat-${id}`);
+      const section = heading?.closest('section');
+      if (!section) {
         continue;
       }
-      const types = [...host.querySelectorAll('button[data-testid^="btn-o"]')].map(btn => ({
-        oid:  btn.dataset.testid.slice(4),
-        name: cleanName(btn.querySelector(':scope > span:not(.MuiButton-icon):not(.MuiTouchRipple-root)')?.textContent || btn.title),
-        icon: btn.querySelector('img')?.src || '',
-      }));
-      cats.push({ id, label: cleanName(host.querySelector('span.uppercase')?.textContent) || id, types });
+      const types = [];
+      for (const img of section.querySelectorAll('button[aria-pressed] > img[src*="/markers/o"]')) {
+        const oid = img.src.match(/\/markers\/(o\d+)\./)?.[1];
+        if (oid) {
+          types.push({ oid, name: typeName(oid), icon: img.src });
+        }
+      }
+      cats.push({ id, label: cleanName(heading.textContent) || id, types });
     }
     return cats;
   }
 
-  async function captureLayout(mid) {
+  function captureLayout() {
     const cats = readLayoutFromDom();
     if (!cats.some(c => c.types.length)) {
       return false;
     }
-    layouts[mid] = cats;
+    layout = cats;
     return true;
   }
 
-  async function switchSiteMap(mid) {
-    if (currentMapMid() === mid) {
-      return true;
+  // Every map is its own page on the site, so switching areas reloads the page and the script.
+  function selectArea(mid) {
+    const map = mapOptions.find(o => o.mid === mid);
+    if (!map || (mid === selectedMid)) {
+      return;
     }
-    const sidebarItem = document.querySelector(`.MapSidebarMenu li:has(img[src$="/icons/map-${mid}.png"])`);
-    if (sidebarItem) {
-      sidebarItem.click();
-    } else {
-      if (!openMapSelect()) {
-        return false;
-      }
-      const option = await waitFor(() => document.querySelector(`li[role="option"][data-value="${mid}"]`), 3000);
-      if (!option) {
-        return false;
-      }
-      option.click();
-    }
-    const switched = await waitFor(() => currentMapMid() === mid, 5000);
-    await sleep(800);
-    return !!switched;
-  }
-
-  async function selectArea(mid) {
-    switching = true;
-    selectedMid = mid;
-    try {
-      if (!(await switchSiteMap(mid)) || !(await captureLayout(mid))) {
-        log(t('layoutFailed', { name: mapName(mid) }), 'error');
-      }
-      await reconcileWithSite();
-    } finally {
-      switching = false;
-    }
-    saveOpts();
-    renderAll();
-  }
-
-  async function followSiteMap(mid) {
-    switching = true;
-    selectedMid = mid;
-    try {
-      await sleep(800);
-      await captureLayout(mid);
-      await reconcileWithSite();
-    } finally {
-      switching = false;
-    }
-    saveOpts();
-    renderAll();
+    location.href = app.mapHref(map.key);
   }
 
   // -- two-way sync with the site's own type toggles and hide-found switch -----
-  function siteTypeSelected() {
-    return window._store?.getState?.()?.marker?.typeSelected ?? null;
-  }
-
   function layoutTypeIds() {
-    return (layouts[selectedMid] || []).flatMap(c => c.types.map(x => x.oid)).filter(oid => idsOf(oid).length > 0);
+    return (layout || []).flatMap(c => c.types.map(x => x.oid)).filter(oid => idsOf(oid).length > 0);
   }
 
-  async function pushToSite(oids) {
+  function pushToSite(oids) {
+    const types = new Set(siteState().types);
+    for (const oid of oids) {
+      if (selected.has(oid)) {
+        types.add(oid);
+      } else {
+        types.delete(oid);
+      }
+    }
     syncLock++;
     try {
-      const siteState = siteTypeSelected() || {};
-      let clicks = 0;
-      for (const oid of oids) {
-        if (selected.has(oid) === (siteState[oid] === true)) {
-          continue;
-        }
-        document.querySelector(`button[data-testid="btn-${oid}"]`)?.click();
-        clicks++;
-        if (clicks % 10 === 0) {
-          await sleep(0);
-        }
-      }
-      await sleep(250);
+      app.setTypes([...types]);
     } finally {
       syncLock--;
-      if (syncLock === 0) {
-        lastTypeSelected = siteTypeSelected();
-      }
+      lastTypeSelected = siteState().types;
     }
   }
 
   function pullFromSite() {
-    const siteState = siteTypeSelected();
-    if (!siteState || syncLock > 0 || switching) {
+    if (syncLock > 0) {
       return;
     }
+    const types = new Set(siteState().types);
     for (const oid of layoutTypeIds()) {
-      setSelected(oid, siteState[oid] === true);
+      setSelected(oid, types.has(oid));
     }
     saveOpts();
     renderCategories();
     renderButtons();
   }
 
-  async function reconcileWithSite() {
-    const siteState = siteTypeSelected();
-    if (!siteState) {
-      return;
-    }
+  function reconcileWithSite() {
+    const types = new Set(siteState().types);
     const oids = layoutTypeIds();
     for (const oid of oids) {
-      if (siteState[oid] === true) {
+      if (types.has(oid)) {
         selected.add(oid);
       }
     }
-    await pushToSite(oids);
+    pushToSite(oids);
   }
 
   function startStoreSync() {
-    if (!window._store?.subscribe) {
-      return;
-    }
-    lastTypeSelected = siteTypeSelected();
-    window._store.subscribe(() => {
-      const siteState = siteTypeSelected();
-      if (siteState === lastTypeSelected) {
+    lastTypeSelected = siteState().types;
+    app.store.subscribe(() => {
+      const state = siteState();
+      if (state.hideFound !== autoHideFound) {
+        autoHideFound = state.hideFound;
+        $('am-autohide').checked = autoHideFound;
+        saveOpts();
+      }
+      if (state.types === lastTypeSelected) {
         return;
       }
-      lastTypeSelected = siteState;
-      if (syncLock === 0 && !switching) {
+      lastTypeSelected = state.types;
+      if (syncLock === 0) {
         clearTimeout(pullTimer);
         pullTimer = setTimeout(pullFromSite, 150);
       }
     });
   }
 
-  function hideFoundInput() {
-    const inputs = document.querySelectorAll('.d-block > .pt-2 input.MuiSwitch-input');
-    return inputs.length ? inputs[inputs.length - 1] : null;
-  }
-
-  function setHideFoundSwitch(on) {
-    const input = hideFoundInput();
-    if (input && input.checked !== on) {
-      input.click();
-    }
-  }
-
-  async function pollSite() {
-    if (busy || switching) {
-      return;
-    }
-    if (autoHideFound) {
-      setHideFoundSwitch(true);
-    }
-    const mid = currentMapMid();
-    if (mid != null && mid !== selectedMid && mapOptions.length) {
-      await followSiteMap(mid);
-    }
-  }
-
   function mapName(mid) {
     return mapOptions.find(o => o.mid === mid)?.name || t('mapFallback', { mid });
-  }
-
-  function typeName(oid) {
-    for (const mid of Object.keys(layouts)) {
-      for (const cat of layouts[mid]) {
-        const t = cat.types.find(x => x.oid === oid);
-        if (t) {
-          return t.name;
-        }
-      }
-    }
-    return oid;
   }
 
   // -- selection helpers ------------------------------------------------------
@@ -1175,37 +1080,16 @@
     }
   }
 
-  function findFoundLoader() {
-    let webpackRequire;
-    window.webpackChunk_N_E?.push([[Symbol('auto-mark')], {}, r => {
-      webpackRequire = r;
-    }]);
-    if (!webpackRequire?.m) {
-      return null;
-    }
-    const moduleId = Object.keys(webpackRequire.m).find(id => String(webpackRequire.m[id]).includes('firestore.marker_loaded'));
-    if (moduleId === undefined) {
-      return null;
-    }
-    return Object.values(webpackRequire(moduleId)).find(v => typeof v === 'function' && String(v).includes('firestore.marker_loaded')) ?? null;
-  }
-
   async function refreshSiteFoundState() {
-    try {
-      const loader = findFoundLoader();
-      if (!loader) {
-        return false;
-      }
-      const s = await getSession();
-      // The site caches the loaded user by uid string. Slashes at the ends keep the same Firestore path
-      // but make the string differ from the cached one, which forces a real reload.
-      const variants = [`${s.uid}/`, `/${s.uid}`, `/${s.uid}/`];
-      await loader(variants[reloadCount++ % variants.length]);
-      return true;
-    } catch (e) {
-      log(e.message, 'error');
+    const cloud = app?.account?.cloud;
+    const user = app && siteState().user;
+    if (!cloud || !user) {
       return false;
     }
+    // The site caches the found list per uid and would keep showing the old one.
+    cloud.loading = null;
+    await app.progress.loadFor(user, cloud);
+    return true;
   }
 
   async function restoreBackup() {
@@ -1400,16 +1284,9 @@
     };
     $('am-autohide').onchange = e => {
       autoHideFound = e.target.checked;
-      setHideFoundSwitch(autoHideFound);
+      app?.setHideFound(autoHideFound);
       saveOpts();
     };
-    document.addEventListener('change', e => {
-      if (e.target === hideFoundInput() && e.target.checked !== autoHideFound) {
-        autoHideFound = e.target.checked;
-        $('am-autohide').checked = autoHideFound;
-        saveOpts();
-      }
-    }, true);
     $('am-batch').onchange = saveOpts;
     $('am-delay').onchange = saveOpts;
 
@@ -1424,7 +1301,6 @@
     collapsedCats = new Set(saved.collapsed || []);
     autoHideFound = saved.autoHideFound === true;
     $('am-autohide').checked = autoHideFound;
-    selectedMid = saved.mid ?? null;
   }
 
   function onCategoryChange(e) {
@@ -1489,7 +1365,6 @@
     }
     const scrollTop = host.scrollTop;
     host.innerHTML = '';
-    const layout = layouts[selectedMid];
     if (!layout) {
       host.textContent = t('openMarkersTab');
       return;
@@ -1567,6 +1442,7 @@
     $('am-unmark').disabled = !ready || done === 0;
     $('am-unmark').textContent = t('unmarkSelected', { n: done });
     $('am-stop').disabled = !busy;
+    $('am-area').disabled = busy;
     $('am-incomplete').disabled = !signedIn || busy || selectedMid == null;
     $('am-fix').disabled = !signedIn || busy || invalidMarks().length === 0;
     $('am-fix').textContent = t('fixInvalid', { n: signedIn ? invalidMarks().length : 0 });
@@ -1610,19 +1486,23 @@
     });
   }
 
-  async function onLanguageChange() {
-    const detected = detectLang();
-    if (detected === lang || busy) {
-      return;
+  // -- boot -------------------------------------------------------------------
+  function attachToSite() {
+    lang = detectLang();
+    mapOptions = readMapOptions();
+    selectedMid = currentMapMid();
+    if (!captureLayout()) {
+      log(t('layoutFailed', { name: mapName(selectedMid) }), 'error');
     }
-    lang = detected;
-    await sleep(1000);
-    mapOptions = await readMapOptions();
-    await captureLayout(currentMapMid());
-    renderAll();
+    reconcileWithSite();
+    if (autoHideFound) {
+      app.setHideFound(true);
+    }
+    autoHideFound = siteState().hideFound;
+    $('am-autohide').checked = autoHideFound;
+    startStoreSync();
   }
 
-  // -- boot -------------------------------------------------------------------
   async function init() {
     console.log(`[AutoMark] init, version ${VERSION}`);
     lang = detectLang();
@@ -1633,22 +1513,15 @@
       log(t('loadFailed', { msg: e.message }), 'error');
       return;
     }
-    const panelReady = await waitFor(() => $('marker-cat-featured') && mapSelectRoot(), 60000);
-    if (!panelReady) {
+    // The site restores its saved type toggles while it loads its markers; wait for that before syncing.
+    app = await waitFor(() => {
+      const candidate = findApp();
+      return candidate?.store.getState().markers ? candidate : null;
+    }, 60000);
+    if (!app) {
       log(t('panelMissing'), 'error');
     } else {
-      mapOptions = await readMapOptions();
-      const mid = currentMapMid();
-      await captureLayout(mid);
-      if (selectedMid == null || !mapOptions.some(o => o.mid === selectedMid)) {
-        selectedMid = mid;
-        await reconcileWithSite();
-      } else if (selectedMid !== mid) {
-        await selectArea(selectedMid);
-      } else {
-        await reconcileWithSite();
-      }
-      startStoreSync();
+      attachToSite();
     }
     await refreshFound();
     setInterval(async () => {
@@ -1656,8 +1529,6 @@
         await refreshFound();
       }
     }, 5000);
-    setInterval(onLanguageChange, 2000);
-    setInterval(pollSite, 1000);
   }
 
   init();
