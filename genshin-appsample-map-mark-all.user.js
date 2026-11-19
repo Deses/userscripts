@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Genshin Appsample Map - Mark All Found
 // @namespace    https://github.com/Deses/userscripts
-// @version      6.0
+// @version      6.1
 // @description  Bulk-mark markers as Found in batched Firestore writes. Pick the categories you want to process, per map area. Only markers the site itself lets you mark are offered.
 // @author       Deses
 // @match        https://genshin-impact-map.appsample.com/*
@@ -16,7 +16,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '6.0';
+  const VERSION = '6.1';
 
   const MARKER_URL    = 'https://game-data.lemonapi.com/gim/markers_all.v5.json';
   const FIRESTORE_API = 'https://firestore.googleapis.com/v1/';
@@ -1140,28 +1140,29 @@
 
   const CSS = `
     #am-panel{position:fixed;bottom:100px;right:10px;z-index:2147483647;background:#1e1e2e;color:#cdd6f4;
-      font:12px monospace;width:360px;border-radius:8px;box-shadow:0 4px 20px rgba(0,0,0,.7);
+      font-family:inherit;font-size:15px;line-height:1.4;width:440px;border-radius:8px;box-shadow:0 4px 20px rgba(0,0,0,.7);
       border:1px solid #45475a;display:flex;flex-direction:column;max-height:calc(100vh - 120px)}
+    #am-panel button,#am-panel select,#am-panel input{font:inherit}
     #am-panel button{border:none;border-radius:5px;padding:6px;cursor:pointer;font-weight:bold;color:#1e1e2e}
     #am-panel button:disabled{opacity:.45;cursor:default}
     #am-header{background:#313244;padding:8px 12px;cursor:move;display:flex;justify-content:space-between;
       align-items:center;border-radius:8px 8px 0 0}
     #am-body{padding:10px;overflow-y:auto}
-    #am-status{background:#181825;border-radius:5px;padding:7px;margin-bottom:8px;font-size:11px;color:#a6adc8;line-height:1.5}
+    #am-status{background:#181825;border-radius:5px;padding:7px;margin-bottom:8px;font-size:14px;color:#a6adc8;line-height:1.5}
     #am-panel select,#am-panel input[type=number]{width:100%;background:#313244;border:1px solid #45475a;color:#cdd6f4;
       border-radius:4px;padding:3px;box-sizing:border-box}
     #am-cats{background:#181825;border-radius:4px;padding:4px 6px;margin:8px 0;max-height:300px;overflow-y:auto}
     #am-cats .am-cat-head{display:flex;align-items:center;justify-content:space-between;padding:3px 0;color:#f9e2af;font-weight:bold}
     #am-cats .am-cat-head label{flex:1}
-    #am-cats .am-cat-head button{width:22px;padding:0;background:#313244;color:#cdd6f4}
+    #am-cats .am-cat-head button{width:26px;padding:0;background:#313244;color:#cdd6f4}
     #am-cats [hidden]{display:none}
     #am-cats label{display:flex;align-items:center;gap:6px;line-height:1.7;cursor:pointer}
-    #am-cats label img{width:18px;height:18px}
+    #am-cats label img{width:22px;height:22px}
     #am-cats .am-name{flex:1}
     #am-cats .am-count{color:#6c7086}
     .am-row{display:flex;gap:6px;margin-bottom:6px}
     .am-err{color:#f38ba8}
-    #am-log{background:#181825;border-radius:4px;height:110px;overflow-y:auto;padding:5px 7px;font-size:10px;
+    #am-log{background:#181825;border-radius:4px;height:140px;overflow-y:auto;padding:5px 7px;font-size:14px;
       color:#bac2de;line-height:1.5}
   `;
 
@@ -1179,8 +1180,8 @@
       <div id="am-header">
         <span style="font-weight:bold;color:#cba6f7">Auto-Mark v${VERSION}</span>
         <span>
-          <span id="am-min" style="cursor:pointer;font-size:16px;margin-right:6px">v</span>
-          <span id="am-close" style="cursor:pointer;font-size:14px;color:#f38ba8">x</span>
+          <span id="am-min" style="cursor:pointer;font-size:18px;margin-right:6px">v</span>
+          <span id="am-close" style="cursor:pointer;font-size:18px;color:#f38ba8">x</span>
         </span>
       </div>
       <div id="am-body">
@@ -1222,7 +1223,7 @@
         <div style="background:#313244;border-radius:4px;height:8px;margin-bottom:3px">
           <div id="am-bar" style="height:8px;width:0%;background:#cba6f7;border-radius:4px;transition:width .15s"></div>
         </div>
-        <div id="am-bar-lbl" style="font-size:10px;color:#6c7086;text-align:right;margin-bottom:5px"></div>
+        <div id="am-bar-lbl" style="font-size:14px;color:#6c7086;text-align:right;margin-bottom:5px"></div>
         <div id="am-log"></div>
       </div>`;
     document.body.appendChild(panel);
