@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         X.com link swapper
 // @namespace    https://github.com/Deses/userscripts
-// @version      1.8
-// @description  Hijack share button to copy an embed link directly, strip params; add twitterwebviewer.com download button
+// @version      1.9
+// @description  Hijack share button to copy an embed link directly, strip params; add a media download button (via the FxTwitter API)
 // @author       ReeceDonovan & Deses
 // @match        https://twitter.com/*
 // @match        https://mobile.twitter.com/*
@@ -13,6 +13,11 @@
 // @license      BSD-3-Clause
 // @updateURL    https://raw.githubusercontent.com/Deses/userscripts/refs/heads/main/X.com%20link%20swapper.user.js
 // @downloadURL  https://raw.githubusercontent.com/Deses/userscripts/refs/heads/main/X.com%20link%20swapper.user.js
+// @grant        GM_xmlhttpRequest
+// @grant        GM_download
+// @connect      api.fxtwitter.com
+// @connect      video.twimg.com
+// @connect      pbs.twimg.com
 // ==/UserScript==
 (function () {
   "use strict";
@@ -146,7 +151,7 @@
     true // capture phase
   );
 
-  // -- Download button (twitterwebviewer.com, video tweets only) -------------
+  // -- Download button (FxTwitter API, any tweet with media) -----------------
   // Filled "download" icon (single path, matches X's own icon style), inlined
   // so nothing is hotlinked.
   const DOWNLOAD_ICON_PATH =
@@ -160,15 +165,70 @@
     return match ? match[1] : null;
   }
 
-  function buildDownloaderUrl(tweetId) {
-    return `https://twitterwebviewer.com/twitter-video-downloader?tweet=${tweetId}`;
+  function hasMedia(article) {
+    return !!article.querySelector(
+      'video, [data-testid="videoPlayer"], [data-testid="videoComponent"], [data-testid="tweetPhoto"]'
+    );
   }
 
-  // Images aren't supported by twitterwebviewer.com, so only offer the button
-  // on tweets that actually embed a video player (GIFs render as <video> too
-  // and are fine to include).
-  function hasVideo(article) {
-    return !!article.querySelector('video, [data-testid="videoPlayer"], [data-testid="videoComponent"]');
+  // Goes through GM_xmlhttpRequest because X's CSP blocks page-level fetches
+  // to other origins.
+  function fetchTweet(tweetId) {
+    return new Promise((resolve, reject) => {
+      GM_xmlhttpRequest({
+        method: "GET",
+        url: `https://api.fxtwitter.com/status/${tweetId}`,
+        responseType: "json",
+        onload: (res) => {
+          const tweet = res.response?.tweet;
+          if ((res.status === 200) && tweet) {
+            resolve(tweet);
+          } else {
+            reject(new Error(`FxTwitter API returned ${res.status}`));
+          }
+        },
+        onerror: () => reject(new Error("FxTwitter API request failed")),
+      });
+    });
+  }
+
+  // The media shown under a tweet can belong to the quoted tweet instead.
+  // For videos, FxTwitter's `url` is already the highest-bitrate mp4.
+  function collectMediaUrls(tweet) {
+    const media = tweet.media?.all?.length ? tweet.media.all : (tweet.quote?.media?.all || []);
+    return media.map((item) => {
+      const isBarePhoto = (item.type === "photo") && !item.url.includes("?");
+      return isBarePhoto ? `${item.url}?name=orig` : item.url;
+    });
+  }
+
+  function fileNameFor(tweet, url, index, total) {
+    const ext = new URL(url).pathname.split(".").pop();
+    const suffix = (total > 1) ? `_${index + 1}` : "";
+    return `${tweet.author.screen_name}_${tweet.id}${suffix}.${ext}`;
+  }
+
+  function saveFile(url, name) {
+    return new Promise((resolve, reject) => {
+      GM_download({ url, name, onload: resolve, onerror: reject, ontimeout: reject });
+    });
+  }
+
+  async function downloadTweetMedia(tweetId) {
+    showToast("⬇️ Fetching media...");
+    try {
+      const tweet = await fetchTweet(tweetId);
+      const urls = collectMediaUrls(tweet);
+      if (!urls.length) {
+        showToast("⚠️ No media found");
+        return;
+      }
+      await Promise.all(urls.map((url, i) => saveFile(url, fileNameFor(tweet, url, i, urls.length))));
+      showToast(`⬇️ Downloaded ${urls.length} file${(urls.length > 1) ? "s" : ""}`);
+    } catch (err) {
+      console.error("[LinkSwapper] Download failed:", err);
+      showToast("⚠️ Download failed");
+    }
   }
 
   function makeDownloadButton(article, wrapperEl) {
@@ -179,8 +239,8 @@
     const btn = wrapperClone.querySelector("button") || wrapperClone;
     btn.removeAttribute("data-testid");
     btn.removeAttribute("aria-pressed");
-    btn.setAttribute("aria-label", "Download video");
-    btn.title = "Download video (twitterwebviewer.com)";
+    btn.setAttribute("aria-label", "Download media");
+    btn.title = "Download media";
 
     // On a single-tweet page (not the timeline) X shows the bookmark count as
     // a <span> next to the icon; strip it so it doesn't get cloned onto our
@@ -213,7 +273,7 @@
         showToast("⚠️ Could not resolve tweet id");
         return;
       }
-      window.open(buildDownloaderUrl(statusId), "_blank", "noopener");
+      downloadTweetMedia(statusId);
     });
     return wrapperClone;
   }
@@ -222,9 +282,9 @@
     const bookmarkBtns = root.querySelectorAll('[data-testid="bookmark"]:not([data-ls-download])');
     bookmarkBtns.forEach((bookmarkBtn) => {
       const article = bookmarkBtn.closest('[data-testid="tweet"]') || bookmarkBtn.closest("article");
-      // No article yet, or no video (yet): leave unmarked so a later mutation
+      // No article yet, or no media (yet): leave unmarked so a later mutation
       // pass (e.g. media finishing its lazy load) can pick it back up.
-      if (!article || !hasVideo(article)) return;
+      if (!article || !hasMedia(article)) return;
 
       bookmarkBtn.setAttribute("data-ls-download", "1");
       // Insert as a new sibling div AFTER bookmark's own wrapper, not inside it.
