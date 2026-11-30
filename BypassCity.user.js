@@ -79,7 +79,6 @@
 // @match        https://bypass.city/*
 // @match        https://adbypass.org/*
 // @match        http://localhost:3000/*
-// @match        *://*/*
 // @license      CC BY-NC 4.0 (https://creativecommons.org/licenses/by-nc/4.0/).
 // @exclude      *://publisher.linkvertise.com/*
 // @exclude      *://linkvertise.com/adfly-notice*
@@ -92,8 +91,8 @@
 // @exclude      *://publisher.linkvertise.com/*
 // @exclude      *://link-mutation.linkvertise.com/*
 // @exclude      *://linkvertise.com/assets/external/thinksuggest
-// @downloadURL  https://api2.adbypass.org/userscript/download/bypass.user.js
-// @updateURL    https://api2.adbypass.org/userscript/download/bypass.meta.js
+// @downloadURL  https://raw.githubusercontent.com/Deses/userscripts/refs/heads/main/BypassCity.user.js
+// @updateURL    https://raw.githubusercontent.com/Deses/userscripts/refs/heads/main/BypassCity.user.js
 
 // @grant        GM_getValue
 // @grant        GM.getValue
@@ -118,11 +117,12 @@
 
 
 
-// @version      14.0.4
+// @version      14.0.4.1
 // @releaseDate  2025-01-29T20:49:59.572Z
 // @author       bypass.city team
 // @connect      bypass.city
 // @connect      adbypass.org
+// @connect      api2.adbypass.org
 // @icon         https://adbypass.org/favicon.ico
 
 // ==/UserScript==
@@ -165,8 +165,9 @@ this URL to always have the latest version: https://api2.adbypass.org/userscript
   };
 
   // src/config.ts
+  var UPSTREAM_VERSION = "14.0.4";
   var config = {
-    version: UserScript.info.script.version,
+    version: UPSTREAM_VERSION,
     buildTime: "1/29/2025, 8:49:59 PM",
     branch: "release",
     release: "1182f49",
@@ -186,15 +187,22 @@ this URL to always have the latest version: https://api2.adbypass.org/userscript
 
   // src/utils.ts
   var sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  var whenBodyReady = () => new Promise((resolve) => {
+    if (document.body) {
+      resolve();
+      return;
+    }
+    document.addEventListener("DOMContentLoaded", () => resolve(), { once: true });
+  });
 
   // src/bypass-city.ts
+  var bypassFinished = false;
   var bypassCityListener = async () => {
     if (window.location.hostname !== "bypass.city" && window.location.hostname !== "localhost" && window.location.hostname !== "adbypass.org") {
       return;
     }
-    injectScriptInfo();
-    sendUserscriptInfoEvent();
     window.addEventListener("bypassComplete", async (event) => {
+      bypassFinished = true;
       const data = event.detail;
       const redirectURL = await UserScript.getValue("bypass.callback");
       console.log("bypassMessage", data);
@@ -204,6 +212,10 @@ this URL to always have the latest version: https://api2.adbypass.org/userscript
       WrappedSet("bypass.data", data);
       window.open(redirectURL, "_self", "noopener,noreferrer");
     });
+    startMirrorWatchdog(() => bypassFinished);
+    await whenBodyReady();
+    injectScriptInfo();
+    sendUserscriptInfoEvent();
   };
   var injectScriptInfo = () => {
     const injectJs = `window.scriptInfo = JSON.parse('${JSON.stringify(config)}')`;
@@ -382,6 +394,19 @@ this URL to always have the latest version: https://api2.adbypass.org/userscript
   };
 
   // src/fetch.ts
+  var rawFetch = (url) => {
+    return new Promise((resolve, reject) => {
+      UserScript.xmlHttpRequest({
+        method: "GET",
+        url,
+        onload: resolve,
+        onerror: reject,
+        ontimeout: reject,
+        onabort: reject,
+        timeout: 5e3
+      });
+    });
+  };
   var jsonFetch = async (url, options) => {
     return new Promise((resolve, reject) => {
       UserScript.xmlHttpRequest({
@@ -409,30 +434,124 @@ this URL to always have the latest version: https://api2.adbypass.org/userscript
     });
   };
 
-  // src/ping.ts
-  var PING_TTL = 5 * 60 * 1e3;
-  var ping = async () => {
-    const cachedAt = await WrappedGet("ping.cache");
-    if (cachedAt && Date.now() - cachedAt < PING_TTL) {
-      return true;
-    }
+  // src/mirrors.ts
+  var MIRRORS = ["https://adbypass.org", "https://bypass.city"];
+  var MIRROR_RETRY_SECONDS = 15;
+  var BLANK_PAGE_TIMEOUT = 20 * 1e3;
+  var DEAD_DOCUMENT_TIMEOUT = 5 * 1e3;
+  var MAX_DEAD_DOCUMENT_RELOADS = 2;
+  var RELOAD_COUNT_KEY = "bypass.deadDocumentReloads";
+  var OVERLAY_ID = "bypass-mirror-overlay";
+  var buildBypassUrl = (base, targetUrl) => {
+    const bypassCityUrl = new URL(`${base}/bypass`);
+    bypassCityUrl.searchParams.set("bypass", targetUrl);
+    bypassCityUrl.searchParams.set("userscript", "true");
+    bypassCityUrl.searchParams.set("userscript-version", config.version);
+    return bypassCityUrl.href;
+  };
+  var isMirrorUp = async (base) => {
     try {
-      const data = await jsonFetch(
-        `${"https://adbypass.org"}/.well-known/ping.json`,
-        {
-          method: "GET",
-          headers: {
-            "Content-Type": "application/json"
-          }
-        }
-      );
-      if (data.ping) {
-        await WrappedSet("ping.cache", Date.now());
+      const pingResponse = await rawFetch(`${base}/.well-known/ping.json`);
+      if (pingResponse.status === 200 && /"ping"\s*:\s*true/.test(pingResponse.responseText)) {
+        return true;
       }
-      return data.ping;
+      const rootResponse = await rawFetch(`${base}/`);
+      return rootResponse.status >= 200 && rootResponse.status < 400;
     } catch (e) {
       return false;
     }
+  };
+  var checkMirrors = async () => {
+    const results = await Promise.all(MIRRORS.map(isMirrorUp));
+    return MIRRORS.map((base, index) => ({ base, up: results[index] }));
+  };
+  var renderMirrorOverlay = (lines, links) => {
+    let overlay = document.getElementById(OVERLAY_ID);
+    if (!overlay) {
+      overlay = document.createElement("div");
+      overlay.id = OVERLAY_ID;
+      overlay.style.cssText = "position:fixed;inset:0;z-index:2147483647;background:#1a1b1e;color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;font:16px sans-serif;text-align:center";
+      document.body.appendChild(overlay);
+    }
+    overlay.textContent = "";
+    for (const line of lines) {
+      const paragraph = document.createElement("p");
+      paragraph.style.margin = "0";
+      paragraph.textContent = line;
+      overlay.appendChild(paragraph);
+    }
+    for (const link of links) {
+      const anchor = document.createElement("a");
+      anchor.href = link.href;
+      anchor.textContent = link.label;
+      anchor.style.color = "#74c0fc";
+      overlay.appendChild(anchor);
+    }
+  };
+  var removeMirrorOverlay = () => {
+    const overlay = document.getElementById(OVERLAY_ID);
+    if (overlay) {
+      overlay.remove();
+    }
+  };
+  var waitForLiveMirror = async (excludedBase, targetUrl) => {
+    await whenBodyReady();
+    const links = MIRRORS.map((base) => ({ label: `Open ${new URL(base).hostname} manually`, href: buildBypassUrl(base, targetUrl) }));
+    for (; ; ) {
+      const statuses = await checkMirrors();
+      const live = statuses.find((status) => status.up && status.base !== excludedBase) || statuses.find((status) => status.up);
+      if (live) {
+        removeMirrorOverlay();
+        return live.base;
+      }
+      for (let remaining = MIRROR_RETRY_SECONDS; remaining > 0; remaining--) {
+        renderMirrorOverlay([
+          `${MIRRORS.map((base) => new URL(base).hostname).join(" / ")} unavailable`,
+          ...statuses.map((status) => `${new URL(status.base).hostname}: down`),
+          `Retrying both in ${remaining}s`
+        ], links);
+        await sleep(1e3);
+      }
+    }
+  };
+  var isMirrorPageBlank = () => {
+    const text = (document.body && document.body.innerText || "").trim();
+    return text.length === 0 || /^(5\d\d\b|bad gateway|service unavailable|gateway time-?out)/i.test(document.title.trim());
+  };
+  var reloadDeadDocument = () => {
+    const reloads = Number(sessionStorage.getItem(RELOAD_COUNT_KEY) || 0);
+    if (reloads >= MAX_DEAD_DOCUMENT_RELOADS) {
+      return false;
+    }
+    sessionStorage.setItem(RELOAD_COUNT_KEY, String(reloads + 1));
+    window.location.reload();
+    return true;
+  };
+  var rebuildDocument = () => {
+    if (!document.documentElement) {
+      document.appendChild(document.createElement("html"));
+    }
+    if (!document.body) {
+      document.documentElement.appendChild(document.createElement("body"));
+    }
+  };
+  var startMirrorWatchdog = async (isFinished) => {
+    await sleep(DEAD_DOCUMENT_TIMEOUT);
+    if (!document.documentElement && reloadDeadDocument()) {
+      return;
+    }
+    await sleep(BLANK_PAGE_TIMEOUT - DEAD_DOCUMENT_TIMEOUT);
+    if (isFinished() || !isMirrorPageBlank()) {
+      sessionStorage.removeItem(RELOAD_COUNT_KEY);
+      return;
+    }
+    const targetUrl = new URL(window.location.href).searchParams.get("bypass");
+    if (!targetUrl) {
+      return;
+    }
+    rebuildDocument();
+    const nextBase = await waitForLiveMirror(window.location.origin, targetUrl);
+    window.location.href = buildBypassUrl(nextBase, targetUrl);
   };
 
   // src/bypassConfig.ts
@@ -717,6 +836,7 @@ this URL to always have the latest version: https://api2.adbypass.org/userscript
     const matchData = match(window.location.href);
     if (!matchData.match)
       return;
+    await whenBodyReady();
     const bypassData = await WrappedGet("bypass.data");
     if (bypassData) {
       notify({});
@@ -726,21 +846,13 @@ this URL to always have the latest version: https://api2.adbypass.org/userscript
       await sleep(1);
       window.open(targetUrl, "_self");
     } else if (matchData.valid_url.test(window.location.href)) {
-      let redirectBase = "https://adbypass.org";
-      const isPing = await ping();
-      if (!isPing) {
-        redirectBase = "https://bypass.city";
-      }
+      const redirectBase = await waitForLiveMirror(null, window.location.href);
       notify({});
       await sleep(2e3);
       await UserScript.deleteValue("bypass.data");
       await UserScript.deleteValue("bypass.callback");
       await UserScript.setValue("bypass.callback", matchData.base);
-      const bypassCityUrl = new URL(`${redirectBase}/bypass`);
-      bypassCityUrl.searchParams.set("bypass", window.location.href);
-      bypassCityUrl.searchParams.set("userscript", "true");
-      bypassCityUrl.searchParams.set("userscript-version", config.version);
-      window.open(bypassCityUrl.href, "_self");
+      window.open(buildBypassUrl(redirectBase, window.location.href), "_self");
     }
   };
   var match = (url) => {
@@ -762,20 +874,12 @@ this URL to always have the latest version: https://api2.adbypass.org/userscript
   // src/speedyLinksIntercept.ts
   var SPEEDY_LINKS_RE = /^https?:\/\/(www\.)?(speedy-links|rapid-links)\.com\/.+/i;
   var launchBypassForUrl = async (targetUrl, newTab) => {
-    let redirectBase = "https://adbypass.org";
-    const isPing = await ping();
-    if (!isPing) {
-      redirectBase = "https://bypass.city";
-    }
+    const redirectBase = await waitForLiveMirror(null, targetUrl);
     const matchData = match(targetUrl);
     await UserScript.deleteValue("bypass.data");
     await UserScript.deleteValue("bypass.callback");
     await UserScript.setValue("bypass.callback", matchData.base || targetUrl);
-    const bypassCityUrl = new URL(`${redirectBase}/bypass`);
-    bypassCityUrl.searchParams.set("bypass", targetUrl);
-    bypassCityUrl.searchParams.set("userscript", "true");
-    bypassCityUrl.searchParams.set("userscript-version", config.version);
-    window.open(bypassCityUrl.href, newTab ? "_blank" : "_self");
+    window.open(buildBypassUrl(redirectBase, targetUrl), newTab ? "_blank" : "_self");
   };
   var speedyLinksInterceptor = () => {
     const handler = (event) => {
@@ -798,11 +902,56 @@ this URL to always have the latest version: https://api2.adbypass.org/userscript
     document.addEventListener("auxclick", handler, true);
   };
 
+  // src/upstreamCheck.ts
+  var UPSTREAM_META_URL = "https://api2.adbypass.org/userscript/download/bypass.meta.js";
+  var UPSTREAM_SOURCE_URL = "https://api2.adbypass.org/userscript/download/bypass.user.js";
+  var UPSTREAM_CHECK_TTL = 6 * 60 * 60 * 1e3;
+  var isNewerVersion = (candidate, current) => {
+    const candidateParts = candidate.split(".").map(Number);
+    const currentParts = current.split(".").map(Number);
+    for (let index = 0; index < Math.max(candidateParts.length, currentParts.length); index++) {
+      const difference = (candidateParts[index] || 0) - (currentParts[index] || 0);
+      if (difference !== 0) {
+        return difference > 0;
+      }
+    }
+    return false;
+  };
+  var checkUpstream = async () => {
+    const checkedAt = await WrappedGet("upstream.checkedAt");
+    if (checkedAt && Date.now() - checkedAt < UPSTREAM_CHECK_TTL) {
+      return;
+    }
+    await WrappedSet("upstream.checkedAt", Date.now());
+    let meta;
+    try {
+      meta = (await rawFetch(UPSTREAM_META_URL)).responseText;
+    } catch (e) {
+      return;
+    }
+    const versionMatch = /@version\s+(\S+)/.exec(meta || "");
+    if (!versionMatch || !isNewerVersion(versionMatch[1], UPSTREAM_VERSION)) {
+      return;
+    }
+    const upstreamVersion = versionMatch[1];
+    if (await WrappedGet("upstream.notified") === upstreamVersion) {
+      return;
+    }
+    await WrappedSet("upstream.notified", upstreamVersion);
+    await whenBodyReady();
+    notify({
+      title: "Upstream update available",
+      text: `Upstream is ${upstreamVersion}, this fork is based on ${UPSTREAM_VERSION}. Source: ${UPSTREAM_SOURCE_URL}`,
+      hideLinks: true
+    });
+  };
+
   // src/main.ts
   (async () => {
     console.info("Linkvertise Userscript", config.version, window.location.href);
     await bypassCityListener();
     speedyLinksInterceptor();
+    checkUpstream();
     await linksListner();
   })();
 })();
