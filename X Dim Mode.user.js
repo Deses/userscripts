@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Dim Mode
 // @namespace    https://github.com/Deses/userscripts
-// @version      2.1
+// @version      2.3
 // @description  Restores the Dim (dark blue) background option to X/Twitter display settings, with a light-to-black tone slider
 // @author       flartiny (original), Deses
 // @match        https://x.com/*
@@ -56,9 +56,16 @@
       --border-color: var(--xdm-border);
     }
 
-    /* Chat / DM interface (Tailwind + shadcn/Radix) */
+    /* Tailwind design tokens (x.com web, chat / DM interface) */
     html.${DIM_CLASS}[data-theme="dark"],
-    html.${DIM_CLASS} [data-theme="dark"] {
+    html.${DIM_CLASS} [data-theme="dark"],
+    html.${DIM_CLASS} .dark-theme {
+      --x-bg-primary: var(--xdm-bg);
+      --x-bg-secondary: var(--xdm-bg-hover);
+      --x-bg-modal: var(--xdm-bg-hover);
+      --x-bg-sheets: var(--xdm-bg-hover);
+      --x-bg-tertiary: var(--xdm-bg-elevated);
+      --x-fg-secondary: var(--xdm-text);
       --background: var(--xdm-bg-hsl);
       --border: var(--xdm-border-hsl);
       --input: var(--xdm-border-hsl);
@@ -71,6 +78,8 @@
       --color-gray-800: var(--xdm-text-hsl);
     }
 
+    /* X paints black on <html>, and <body> is only one viewport tall */
+    html.${DIM_CLASS},
     html.${DIM_CLASS} body {
       background-color: var(--xdm-bg) !important;
     }
@@ -256,8 +265,6 @@
     `;
   }
 
-  const CHECKMARK_SVG = `<svg viewBox="0 0 24 24" aria-hidden="true" class="r-4qtqp9 r-yyyyoo r-dnmrzs r-bnwqim r-lrvibr r-m6rgpd r-jwli3a r-1hjwoze r-12ym1je"><g><path d="M9.64 18.952l-5.55-4.861 1.317-1.504 3.951 3.459 8.459-10.948L19.4 6.32 9.64 18.952z"></path></g></svg>`;
-
   // -- State -----------------------------------------------------------------
 
   const root = document.documentElement;
@@ -406,39 +413,26 @@
 
   // -- Display settings page -------------------------------------------------
 
+  // X's background picker: one row per theme (light / dark / system), each
+  // holding a label, a Base UI radio span and a hidden input with the value.
   function getRadioGroup() {
-    const bgRadio = document.querySelector('input[name="background-picker"]');
-    return bgRadio ? bgRadio.closest('[role="radiogroup"]') : null;
+    const darkInput = document.querySelector('[role="radiogroup"] input[type="radio"][value="dark"]');
+    return darkInput ? darkInput.closest('[role="radiogroup"]') : null;
   }
 
-  function setSelected(btn) {
-    btn.style.borderColor = ACCENT;
-    btn.style.borderWidth = "2px";
-    const circle = btn.querySelector('[role="radio"] > div');
-    if (circle) {
-      circle.style.backgroundColor = ACCENT;
-      circle.style.borderColor = ACCENT;
-      circle.innerHTML = CHECKMARK_SVG;
-    }
-    const input = btn.querySelector('input[type="radio"]');
-    if (input) {
-      input.checked = true;
-    }
+  function getXRow(radiogroup, mode) {
+    const input = radiogroup.querySelector(`input[type="radio"][value="${mode}"]`);
+    return input ? input.parentElement : null;
   }
 
-  function setUnselected(btn) {
-    btn.style.borderColor = "rgb(51, 54, 57)";
-    btn.style.borderWidth = "1px";
-    const circle = btn.querySelector('[role="radio"] > div');
-    if (circle) {
-      circle.style.backgroundColor = "rgba(0, 0, 0, 0)";
-      circle.style.borderColor = "rgb(185, 202, 211)";
-      circle.innerHTML = "";
+  function setChecked(row, checked) {
+    const radio = row.querySelector('[role="radio"]');
+    if (!radio) {
+      return;
     }
-    const input = btn.querySelector('input[type="radio"]');
-    if (input) {
-      input.checked = false;
-    }
+    radio.toggleAttribute("data-checked", checked);
+    radio.toggleAttribute("data-unchecked", !checked);
+    radio.setAttribute("aria-checked", String(checked));
   }
 
   function syncSettingsButtons() {
@@ -447,7 +441,7 @@
     if (!picker) {
       return;
     }
-    const [lightBtn, , darkBtn] = picker.querySelectorAll(":scope > div");
+    const [lightBtn, , darkBtn] = picker.children;
     const xIsDark = isLightsOut();
     const dimShown = enabled && xIsDark;
 
@@ -459,47 +453,16 @@
       }
     }
 
-    for (const btn of picker.querySelectorAll(":scope > div")) {
-      setUnselected(btn);
-    }
-    if (!xIsDark) {
-      setSelected(lightBtn);
-    } else if (enabled) {
-      setSelected(dimBtn);
-    } else {
-      setSelected(darkBtn);
-    }
-  }
-
-  function disableSystemTheme() {
-    const systemToggle = document.querySelector('input[type="checkbox"][role="switch"]');
-    if (systemToggle && systemToggle.checked) {
-      systemToggle.click();
-    }
-  }
-
-  function hideSystemToggle() {
-    const systemToggle = document.querySelector('input[type="checkbox"][role="switch"]');
-    const radiogroup = getRadioGroup();
-    if (!systemToggle || !radiogroup) {
-      return;
-    }
-    let row = systemToggle;
-    while (row.parentElement && !row.parentElement.contains(radiogroup)) {
-      row = row.parentElement;
-    }
-    if (!row.contains(radiogroup)) {
-      row.style.display = "none";
-    }
+    setChecked(lightBtn, !xIsDark);
+    setChecked(dimBtn, xIsDark && enabled);
+    setChecked(darkBtn, xIsDark && !enabled);
   }
 
   function chooseMode(mode) {
-    disableSystemTheme();
-    const xCards = getRadioGroup().querySelectorAll(":scope > div");
-    const xCard = mode === "light" ? xCards[0] : xCards[xCards.length - 1];
-    const xInput = xCard.querySelector('input[type="radio"]');
-    if (xInput && !xInput.checked) {
-      xInput.click();
+    const xMode = (mode === "light") ? "light" : "dark";
+    const xRadio = getXRow(getRadioGroup(), xMode).querySelector('[role="radio"]');
+    if (xRadio.getAttribute("aria-checked") !== "true") {
+      xRadio.click();
     }
     setEnabled(mode === "dim");
   }
@@ -557,21 +520,19 @@
     }
     injectPicker();
     injectSlider();
-    hideSystemToggle();
   }
 
-  function cloneCard(sourceCard) {
-    const card = sourceCard.cloneNode(true);
-    card.removeAttribute("id");
-    for (const el of card.querySelectorAll("[id]")) {
-      el.removeAttribute("id");
+  // The clone must not point back at X's own radio through ids, or clicking
+  // its label would toggle X's hidden input behind our back.
+  function cloneRow(sourceRow) {
+    const row = sourceRow.cloneNode(true);
+    row.querySelector('input[type="radio"]').remove();
+    for (const el of [row, ...row.querySelectorAll("*")]) {
+      for (const attr of ["id", "for", "aria-labelledby", "aria-describedby"]) {
+        el.removeAttribute(attr);
+      }
     }
-    const input = card.querySelector('input[type="radio"]');
-    if (input) {
-      input.name = "x-dim-picker";
-      input.checked = false;
-    }
-    return card;
+    return row;
   }
 
   function injectPicker() {
@@ -579,33 +540,18 @@
       return;
     }
     const radiogroup = getRadioGroup();
-    if (!radiogroup) {
-      return;
-    }
-    const xCards = radiogroup.querySelectorAll(":scope > div");
-    if (xCards.length < 2) {
+    const xLightRow = radiogroup && getXRow(radiogroup, "light");
+    const xDarkRow = radiogroup && getXRow(radiogroup, "dark");
+    if (!xLightRow || !xDarkRow) {
       return;
     }
 
-    const lightBtn = cloneCard(xCards[0]);
-    const dimBtn = cloneCard(xCards[xCards.length - 1]);
-    const darkBtn = cloneCard(xCards[xCards.length - 1]);
+    const lightBtn = cloneRow(xLightRow);
+    const dimBtn = cloneRow(xDarkRow);
+    const darkBtn = cloneRow(xDarkRow);
 
     dimBtn.id = DIM_BTN_ID;
-    dimBtn.style.setProperty("background-color", "rgb(21, 32, 43)", "important");
-    darkBtn.style.setProperty("background-color", "rgb(0, 0, 0)", "important");
-    const lightLabel = lightBtn.querySelector("span");
-    if (lightLabel) {
-      lightLabel.textContent = "Light";
-    }
-    const dimLabel = dimBtn.querySelector("span");
-    if (dimLabel) {
-      dimLabel.textContent = "Dim";
-    }
-    const dimInput = dimBtn.querySelector('input[type="radio"]');
-    if (dimInput) {
-      dimInput.setAttribute("aria-label", "Dim");
-    }
+    dimBtn.querySelector("label span").textContent = "Dim";
 
     const picker = radiogroup.cloneNode(false);
     picker.id = PICKER_ID;
@@ -616,7 +562,6 @@
 
     radiogroup.insertAdjacentElement("afterend", picker);
     radiogroup.style.display = "none";
-    disableSystemTheme();
     syncSettingsButtons();
   }
 

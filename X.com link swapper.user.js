@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X.com link swapper
 // @namespace    https://github.com/Deses/userscripts
-// @version      1.9
+// @version      2.0
 // @description  Hijack share button to copy an embed link directly, strip params; add a media download button (via the FxTwitter API)
 // @author       ReeceDonovan & Deses
 // @match        https://twitter.com/*
@@ -59,24 +59,6 @@
         opacity: 1;
         transform: translateX(-50%) translateY(0);
       }
-      /* X's native hover pill is sized/driven by internal React state, not
-         plain inherited CSS, so cloneNode() can't reliably bring it along -
-         force our own fixed, correctly-sized circle instead of guessing which
-         cloned ancestor (if any) happens to already be the right size. */
-      .ls-dl-btn {
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        width: 34.75px;
-        height: 34.75px;
-        border-radius: 9999px;
-        transition: background-color 0.2s ease, color 0.2s ease;
-      }
-      .ls-dl-btn:hover,
-      .ls-dl-btn:focus-visible {
-        background-color: rgba(29, 155, 240, 0.1);
-        color: rgb(29, 155, 240);
-      }
     `;
     document.head.appendChild(style);
   }
@@ -97,9 +79,15 @@
 
   // -- Helpers ---------------------------------------------------------------
 
-  // Identify the share button by its specific SVG upload-arrow path
-  function isShareButton(btn) {
-    return !!btn.querySelector('path[d^="M12 2.59l5.7 5.7"]');
+  const POST_SELECTOR = "article[data-xp-post]";
+
+  // The analytics link in the action bar always belongs to the post itself;
+  // plain /status/ links can also point at a quoted post.
+  function getStatusPath(article) {
+    const anchor =
+      article.querySelector('a[href*="/status/"][href$="/analytics"]') ||
+      article.querySelector('a[href*="/status/"]');
+    return anchor ? anchor.getAttribute("href") : null;
   }
 
   function buildEmbedUrl(href) {
@@ -127,26 +115,38 @@
   }
 
   // -- Share button interception ---------------------------------------------
-  // Use capture phase so we fire before X's own listeners open the menu
+  // Capture phase, so we run before X's own listeners. X's menu opens on
+  // pointerdown, so those are swallowed too; the copy itself happens on click.
+
+  function getShareTarget(event) {
+    const btn = event.target.closest('button[data-engagement-action="share"]');
+    const article = btn && btn.closest(POST_SELECTOR);
+    return article ? getStatusPath(article) : null;
+  }
+
+  for (const type of ["pointerdown", "mousedown"]) {
+    document.addEventListener(
+      type,
+      (event) => {
+        if (getShareTarget(event)) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      },
+      true
+    );
+  }
 
   document.addEventListener(
     "click",
     (event) => {
-      const btn = event.target.closest('button[aria-haspopup="menu"]');
-      if (!btn || !isShareButton(btn)) return;
-
-      // Must be inside a tweet article
-      const article = btn.closest('[data-testid="tweet"]') || btn.closest("article");
-      if (!article) return;
-
-      // Grab the status link from the article - pick the deepest /status/ href
-      const statusAnchor = [...article.querySelectorAll('a[href*="/status/"]')].pop();
-      if (!statusAnchor) return;
+      const statusPath = getShareTarget(event);
+      if (!statusPath) return;
 
       event.preventDefault();
       event.stopPropagation();
 
-      copyAndToast(buildEmbedUrl(statusAnchor.getAttribute("href")));
+      copyAndToast(buildEmbedUrl(statusPath));
     },
     true // capture phase
   );
@@ -159,16 +159,13 @@
     'l2.29-2.3a1 1 0 1 1 1.42 1.42l-4 4a1 1 0 0 1-.71.29zM5 18a1 1 0 0 0 0 2h14a1 1 0 1 0 0-2z"/>';
 
   function getStatusId(article) {
-    const statusAnchor = [...article.querySelectorAll('a[href*="/status/"]')].pop();
-    if (!statusAnchor) return null;
-    const match = statusAnchor.getAttribute("href").match(/\/status\/(\d+)/);
+    const statusPath = getStatusPath(article);
+    const match = statusPath && statusPath.match(/\/status\/(\d+)/);
     return match ? match[1] : null;
   }
 
   function hasMedia(article) {
-    return !!article.querySelector(
-      'video, [data-testid="videoPlayer"], [data-testid="videoComponent"], [data-testid="tweetPhoto"]'
-    );
+    return !!article.querySelector('video, img[src*="pbs.twimg.com/media/"]');
   }
 
   // Goes through GM_xmlhttpRequest because X's CSP blocks page-level fetches
@@ -231,38 +228,29 @@
     }
   }
 
-  function makeDownloadButton(article, wrapperEl) {
-    // Clone the bookmark button's OWN wrapper div (not just the <button>), so
-    // the download button gets its own flex item exactly like reply/retweet/
-    // like/bookmark/share each have, instead of being stuffed inside bookmark's.
-    const wrapperClone = wrapperEl.cloneNode(true);
-    const btn = wrapperClone.querySelector("button") || wrapperClone;
-    btn.removeAttribute("data-testid");
+  // X's buttons are plain Tailwind classes, so a clone of the bookmark keeps
+  // its hover pill and colours without any extra CSS.
+  function makeDownloadButton(article, bookmarkEl) {
+    const wrapperClone = bookmarkEl.cloneNode(true);
+    wrapperClone.setAttribute("data-engagement-action", "download");
+    wrapperClone.removeAttribute("data-ls-download");
+    const btn = wrapperClone.querySelector("button");
+    btn.removeAttribute("id");
     btn.removeAttribute("aria-pressed");
+    btn.removeAttribute("data-base-ui-tooltip-trigger");
     btn.setAttribute("aria-label", "Download media");
     btn.title = "Download media";
 
-    // On a single-tweet page (not the timeline) X shows the bookmark count as
-    // a <span> next to the icon; strip it so it doesn't get cloned onto our
-    // download button as a fake "download count".
-    wrapperClone.querySelectorAll("span").forEach((span) => span.remove());
-
+    // On a single-post page the bookmark count sits next to the icon; drop it
+    // so it does not show up as a fake "download count".
     const svg = wrapperClone.querySelector("svg");
-    if (svg) {
-      // Force the coordinate grid our path was authored for and X's usual
-      // icon size, instead of trusting whatever the cloned bookmark svg had -
-      // otherwise a mismatched viewBox stretches/shrinks our glyph unevenly.
-      svg.setAttribute("viewBox", "0 0 24 24");
-      svg.setAttribute("width", "18.75");
-      svg.setAttribute("height", "18.75");
-      svg.innerHTML = DOWNLOAD_ICON_PATH;
+    for (const sibling of [...svg.parentElement.children]) {
+      if (sibling !== svg) {
+        sibling.remove();
+      }
     }
-
-    // Give the icon's immediate wrapper a fixed, correctly-sized circle
-    // ourselves (see the .ls-dl-btn comment above) rather than relying on
-    // whichever cloned ancestor might already happen to be the right size.
-    const hoverTarget = (svg && svg.parentElement) || btn;
-    hoverTarget.classList.add("ls-dl-btn");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.innerHTML = DOWNLOAD_ICON_PATH;
 
     btn.addEventListener("click", (event) => {
       event.preventDefault();
@@ -279,17 +267,15 @@
   }
 
   function insertDownloadButtons(root = document) {
-    const bookmarkBtns = root.querySelectorAll('[data-testid="bookmark"]:not([data-ls-download])');
-    bookmarkBtns.forEach((bookmarkBtn) => {
-      const article = bookmarkBtn.closest('[data-testid="tweet"]') || bookmarkBtn.closest("article");
+    const bookmarks = root.querySelectorAll('[data-engagement-action="bookmark"]:not([data-ls-download])');
+    bookmarks.forEach((bookmarkEl) => {
+      const article = bookmarkEl.closest(POST_SELECTOR);
       // No article yet, or no media (yet): leave unmarked so a later mutation
       // pass (e.g. media finishing its lazy load) can pick it back up.
       if (!article || !hasMedia(article)) return;
 
-      bookmarkBtn.setAttribute("data-ls-download", "1");
-      // Insert as a new sibling div AFTER bookmark's own wrapper, not inside it.
-      const wrapperEl = bookmarkBtn.parentElement || bookmarkBtn;
-      wrapperEl.insertAdjacentElement("afterend", makeDownloadButton(article, wrapperEl));
+      bookmarkEl.setAttribute("data-ls-download", "1");
+      bookmarkEl.insertAdjacentElement("afterend", makeDownloadButton(article, bookmarkEl));
     });
   }
 
