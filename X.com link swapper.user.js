@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X.com link swapper
 // @namespace    https://github.com/Deses/userscripts
-// @version      2.0
+// @version      2.1
 // @description  Hijack share button to copy an embed link directly, strip params; add a media download button (via the FxTwitter API)
 // @author       ReeceDonovan & Deses
 // @match        https://twitter.com/*
@@ -79,15 +79,25 @@
 
   // -- Helpers ---------------------------------------------------------------
 
-  const POST_SELECTOR = "article[data-xp-post]";
+  // X serves some accounts a build whose posts lack data-xp-post.
+  function findPost(el) {
+    return el.closest("article[data-xp-post]") || el.closest("article");
+  }
 
-  // The analytics link in the action bar always belongs to the post itself;
-  // plain /status/ links can also point at a quoted post.
+  // The analytics link in the action bar and the wrapper's data-href always
+  // belong to the post itself; plain /status/ links can also point at a quoted
+  // post. Some builds have no analytics link.
   function getStatusPath(article) {
-    const anchor =
-      article.querySelector('a[href*="/status/"][href$="/analytics"]') ||
-      article.querySelector('a[href*="/status/"]');
-    return anchor ? anchor.getAttribute("href") : null;
+    const analyticsLink = article.querySelector('a[href*="/status/"][href$="/analytics"]');
+    if (analyticsLink) {
+      return analyticsLink.getAttribute("href");
+    }
+    const wrapper = article.closest('[data-href*="/status/"]');
+    if (wrapper) {
+      return wrapper.getAttribute("data-href");
+    }
+    const statusLink = article.querySelector('a[href*="/status/"]');
+    return statusLink ? statusLink.getAttribute("href") : null;
   }
 
   function buildEmbedUrl(href) {
@@ -120,7 +130,7 @@
 
   function getShareTarget(event) {
     const btn = event.target.closest('button[data-engagement-action="share"]');
-    const article = btn && btn.closest(POST_SELECTOR);
+    const article = btn && findPost(btn);
     return article ? getStatusPath(article) : null;
   }
 
@@ -234,7 +244,7 @@
     const wrapperClone = bookmarkEl.cloneNode(true);
     wrapperClone.setAttribute("data-engagement-action", "download");
     wrapperClone.removeAttribute("data-ls-download");
-    const btn = wrapperClone.querySelector("button");
+    const btn = wrapperClone.querySelector("button") || wrapperClone;
     btn.removeAttribute("id");
     btn.removeAttribute("aria-pressed");
     btn.removeAttribute("data-base-ui-tooltip-trigger");
@@ -269,7 +279,7 @@
   function insertDownloadButtons(root = document) {
     const bookmarks = root.querySelectorAll('[data-engagement-action="bookmark"]:not([data-ls-download])');
     bookmarks.forEach((bookmarkEl) => {
-      const article = bookmarkEl.closest(POST_SELECTOR);
+      const article = findPost(bookmarkEl);
       // No article yet, or no media (yet): leave unmarked so a later mutation
       // pass (e.g. media finishing its lazy load) can pick it back up.
       if (!article || !hasMedia(article)) return;
